@@ -1,187 +1,244 @@
-"""High-level document workflows that combine storage, indexing, and AI services."""
+"""Application orchestration, avoiding stateful LLM chains stored in global variables."""
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterator
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+
+from fastapi import HTTPException
 
 from app.config.config import Settings
-from app.services.session_storage import SessionStorage
-from app.ai_module.retrieval import IndexService
-from app.ai_module.document_ingestion import Embedder, ParsedDocument
-from app.ai_module.schemas import AskRequest, ChatResponse, DocumentAnalysis, CompareResponse, SourceHit
+from app.ai_module.schemas import AskRequest, ChatResponse, CompareResponse, DocumentAnalysis, DocumentWorkflow
+from app.ai_module.document_chat import DocumentChatService
+from app.ai_module.document_chat_graph import build_document_chat_graph
+from app.ai_module.document_compare import DocumentCompareService
+from app.ai_module.document_analysis import DocumentAnalysisService
+from app.ai_module.document_ingestion import DocumentIngestionService, ParsedDocument, parse_bytes
+from app.ai_module.document_ingestion import make_embedder
 from app.utils.model_provider import ModelProvider
+from app.ai_module.retrieval import IndexService
+from app.services.document_result_cache import DocumentResultCache
+from app.services.background_jobs import BackgroundJobs
+from app.services.instruction_defaults import InstructionDefaultsStore
+from app.services.request_limits import RequestLimits
+from app.services.result_reviews import ResultReviewStore
+from app.services.conversations import ConversationService
+from app.services.session_storage import SessionManifest, SessionStorage, StoredMessage
+
+
+def _document_result_key(
+    settings: Settings, user: str, version: int, *documents: tuple[str, str], custom_instructions: str = ""
+) -> tuple:
+    """Builds a cache key from the workflow, owner, settings, and version."""
+    models = {
+        "google": (settings.google_chat_model,),
+        "groq": (settings.groq_chat_model, *settings.groq_fallback_models),
+        "openai": (settings.openai_chat_model,),
+    }
+    return (
+        user, version, settings.llm_provider, models[settings.llm_provider],
+        settings.max_upload_mb, settings.max_pages, settings.max_extracted_chars,
+        documents,
+        sha256(custom_instructions.encode("utf-8")).hexdigest(),
+    )
 
 
 class PortalService:
-    """Orchestrates document upload, indexing, chat, analysis, and comparison."""
-
+    """High-level orchestration of application services and workflows."""
     def __init__(self, settings: Settings):
+        """Initializes PortalService and stores its dependencies, settings, and runtime state."""
         self.settings = settings
-        self.warehouse = SessionStorage(settings.storage_root)
-        self.models = ModelProvider(settings)
-        self.embedder = self._create_embedder()
+        self.analysis_settings = replace(
+            settings,
+            max_upload_mb=settings.max_analysis_file_mb,
+            max_pages=settings.max_analysis_pages,
+            max_extracted_chars=settings.max_analysis_extracted_chars,
+        )
+        self.warehouse = SessionStorage(settings.storage_root / "sessions")
+        self.request_limits = RequestLimits(settings.storage_root / "request_limits.sqlite3", settings)
+        self.jobs = BackgroundJobs(settings.max_background_jobs_per_user)
+        self.embedder = make_embedder(settings)
         self.index = IndexService(self.warehouse, self.embedder, settings)
-        self._chat_service = None
-        self._conversations: dict[str, list[dict]] = {}
+        self.models = ModelProvider(settings)
+        chat_models = self.models
+        if settings.chat_provider != settings.llm_provider:
+            chat_models = ModelProvider(settings, provider=settings.chat_provider)
+        self.document_chat = DocumentChatService(settings, chat_models)
+        self.document_chat_graph = build_document_chat_graph(self.document_chat, self.index)
+        self.conversations = ConversationService(
+            settings, self.warehouse, self.document_chat, self.document_chat_graph, self.index,
+        )
+        self.document_ingestion = DocumentIngestionService(settings)
+        self.document_analysis = DocumentAnalysisService(settings, self.models)
+        self.document_compare = DocumentCompareService(settings, self.document_analysis)
+        self.document_results = DocumentResultCache()
+        self.result_reviews = ResultReviewStore(settings.storage_root / "result_reviews")
+        self.instructions = InstructionDefaultsStore(settings.storage_root / "instruction_defaults")
 
-    def _create_embedder(self) -> Embedder:
-        """Create the configured embedder."""
-        from app.ai_module.document_ingestion import make_embedder
-        return make_embedder(self.settings)
+    def create_session(self, user: str, name: str = "My Knowledge Base") -> dict:
+        """Creates session."""
+        return self.warehouse.create(user, name)
 
-    @property
-    def chat_service(self):
-        if self._chat_service is None:
-            from app.ai_module.document_chat import DocumentChatService
-            self._chat_service = DocumentChatService(self.settings, self.models)
-        return self._chat_service
+    def list_knowledge_bases(self, user: str) -> list[dict]:
+        """Lists knowledge bases."""
+        return self.warehouse.list_owned(user)
 
-    def create_session(self, owner: str) -> dict:
-        """Create a new document session."""
-        manifest = self.warehouse.create(owner)
-        return {"session_id": manifest["session_id"]}
+    def session_detail(self, sid: str, user: str) -> dict:
+        """Returns an owned knowledge base with its documents and chat history."""
+        with self.warehouse.lock:
+            manifest = self.warehouse.owned(sid, user)
+            history = self.conversations.read_document_history(sid)
+        return dict(self.warehouse.public_manifest(manifest), history=history)
 
-    def session_detail(self, session_id: str, owner: str) -> dict:
-        """Get session details including document list."""
-        manifest = self.warehouse.owned(session_id, owner)
-        return {
-            "session_id": session_id,
-            "documents": manifest.get("documents", []),
-            "created_at": manifest.get("created_at"),
-        }
+    def ingest(self, sid: str, user: str, documents: list[ParsedDocument]) -> dict:
+        """Indexes parsed documents into an owned knowledge base."""
+        return self.index.add(sid, user, documents)
 
-    def saved_dataset_session(self, owner: str) -> dict | None:
-        """Find an existing session with dataset documents loaded."""
-        sessions = self.warehouse.list_sessions(owner)
-        for session in sessions:
-            if session.get("documents") and self.index.has_saved_index(session["session_id"], session):
-                return {
-                    "session_id": session["session_id"],
-                    "documents": session.get("documents", []),
-                }
+    def ingest_uploads(self, sid: str, user: str, uploads: list[tuple[str, bytes]]) -> dict:
+        """Validates uploaded files and indexes their parsed content."""
+        result = self.ingest(sid, user, [parse_bytes(name, content, self.settings) for name, content in uploads])
+        return dict(result, session_id=sid)
+
+    def ingest_dataset(self, sid: str, user: str) -> dict:
+        """Load supported documents from the configured, server-owned dataset folder."""
+        self.warehouse.owned(sid, user)
+        dataset_key, _ = self.document_ingestion.dataset_snapshot()
+        documents, skipped, discovered = self.document_ingestion.load_dataset()
+        result = self.index.add(sid, user, documents, dataset_key=dataset_key)
+        return dict(
+            result,
+            discovered_files=discovered,
+            processed_files=len(documents),
+            skipped_files=skipped,
+        )
+
+    def saved_dataset_session(self, user: str) -> dict | None:
+        """Finds the user's existing indexed server-dataset session."""
+        try:
+            dataset_key, dataset_documents = self.document_ingestion.dataset_snapshot()
+        except HTTPException as error:
+            if error.status_code in (400, 404):
+                return None
+            raise
+
+        matches: list[SessionManifest] = []
+        for folder in self.warehouse.root.iterdir():
+            if not folder.is_dir():
+                continue
+            try:
+                manifest = self.warehouse.owned(folder.name, user)
+            except HTTPException as error:
+                if error.status_code in (400, 404):
+                    continue
+                raise
+            except OSError:
+                continue
+            indexed = {(doc["name"], doc["sha256"]) for doc in manifest["documents"]}
+            if "dataset_key" in manifest:
+                if manifest["dataset_key"] != dataset_key or not indexed <= dataset_documents:
+                    continue
+            elif not indexed or indexed != dataset_documents:
+                continue
+            matches.append(manifest)
+
+        for manifest in sorted(matches, key=lambda item: item["created_at"], reverse=True):
+            sid = manifest["session_id"]
+            with self.warehouse.index_locks.hold(sid):
+                if self.index.has_saved_index(sid, manifest):
+                    return self.session_detail(sid, user)
         return None
 
-    def ingest(self, session_id: str, owner: str, documents: list[ParsedDocument]) -> dict:
-        """Add documents to a session's vector index."""
-        return self.index.add(session_id, owner, documents)
+    def general_chat_history(self, user: str, conversation_id: str) -> list[StoredMessage]:
+        """Returns the owner's saved general-chat history."""
+        return self.conversations.general_chat_history(user, conversation_id)
 
-    def ingest_dataset(self, session_id: str, owner: str) -> dict:
-        """Load documents from the configured dataset directory."""
-        from app.ai_module.document_ingestion import DocumentIngestionService
+    def list_conversations(self, user: str, sid: str | None = None) -> list[dict]:
+        """Lists conversations."""
+        return self.conversations.list_conversations(user, sid)
 
-        ingestion = DocumentIngestionService(self.settings)
-        documents, skipped, total = ingestion.load_dataset()
-        result = self.index.add(session_id, owner, documents)
-        result["skipped"] = skipped
-        result["total_files"] = total
-        return result
+    def get_conversation(
+        self, user: str, conversation_id: str, sid: str | None = None,
+    ) -> list[StoredMessage]:
+        """Returns one saved conversation, optionally limited to a knowledge base."""
+        return self.conversations.get_conversation(user, conversation_id, sid)
 
-    def chat(self, session_id: str, owner: str, request: AskRequest) -> ChatResponse:
-        """Answer a question using indexed documents."""
-        question = request.question.strip()
-        conversation_id = request.conversation_id or session_id
-        history = self._conversations.get(conversation_id, [])
+    def direct_chat(self, data: AskRequest, user: str | None = None) -> ChatResponse:
+        """Answers a general chat question without document retrieval."""
+        return self.conversations.direct_chat(data, user)
 
-        # Check for small talk first
-        if self.chat_service.is_small_talk(question):
-            answer = self.chat_service.answer_directly(question)
-            return ChatResponse(
-                answer=answer,
-                sources=[],
-                session_id=session_id,
-                mode=self.settings.llm_provider,
-                answer_kind="general",
+    def chat(self, sid: str, user: str, data: AskRequest) -> ChatResponse:
+        """Answers a question using documents in the selected knowledge base."""
+        return self.conversations.chat(sid, user, data)
+
+    def direct_chat_stream(self, data: AskRequest, user: str) -> Iterator[dict]:
+        """Streams a general chat answer."""
+        return self.conversations.direct_chat_stream(data, user)
+
+    def chat_stream(self, sid: str, user: str, data: AskRequest) -> Iterator[dict]:
+        """Streams an answer grounded in the selected knowledge base."""
+        return self.conversations.chat_stream(sid, user, data)
+
+    def analyze(self, doc: ParsedDocument, custom_instructions: str = ""):
+        """Runs the document analysis workflow."""
+        return self.document_analysis.analyze(doc, custom_instructions)
+
+    def compare(self, ref: ParsedDocument, updated: ParsedDocument, custom_instructions: str = ""):
+        """Runs the document comparison workflow."""
+        return self.document_compare.compare(ref, updated, custom_instructions)
+
+    def _revision_instructions(
+        self, user: str, workflow: DocumentWorkflow, source_files: list[list[str]], review_id: str, instructions: str,
+    ) -> str:
+        """Combines saved feedback and user instructions for a report revision."""
+        note = self.result_reviews.revision_note(review_id, user, workflow, source_files)
+        if not instructions:
+            return note
+        return f"Original preferences:\n{instructions}\n\nLatest review instructions (take priority):\n{note}"
+
+    def analyze_upload(
+        self, user: str, upload: tuple[str, bytes], instructions: str, revision_of: str | None = None,
+    ) -> tuple[DocumentAnalysis, str]:
+        """Analyzes an uploaded document and saves the report for review."""
+        name, content = upload
+        instructions = instructions.strip()
+        settings = self.analysis_settings
+        digest = sha256(content).hexdigest()
+        source_files = [[name, digest]]
+
+        def generate(preferences: str) -> DocumentAnalysis:
+            """Parses the uploaded file and creates its analysis result."""
+            return self.analyze(parse_bytes(name, content, settings), preferences)
+
+        if revision_of is not None:
+            result = generate(self._revision_instructions(user, "analysis", source_files, revision_of, instructions))
+        else:
+            key = _document_result_key(settings, user, 1, (name, digest), custom_instructions=instructions)
+            result = self.document_results.resolve(
+                "document_analysis", key, DocumentAnalysis, lambda: generate(instructions),
             )
+        return result, self.result_reviews.create(user, "analysis", source_files, result, revision_of)
 
-        # Rewrite query if there's history
-        search_query = self.chat_service.rewrite_query(question, history) if history else question
+    def compare_upload(
+        self, user: str, reference: tuple[str, bytes], actual: tuple[str, bytes], instructions: str,
+        revision_of: str | None = None,
+    ) -> tuple[CompareResponse, str]:
+        """Compares two uploaded documents and saves the report for review."""
+        instructions = instructions.strip()
+        source_files = [[name, sha256(content).hexdigest()] for name, content in (reference, actual)]
 
-        # Search for relevant chunks
-        hits = self.index.search(session_id, owner, search_query, k=request.top_k)
+        def generate(preferences: str) -> CompareResponse:
+            """Parses both uploaded files and creates their comparison result."""
+            return self.compare(parse_bytes(*reference, self.settings), parse_bytes(*actual, self.settings), preferences)
 
-        # Generate answer
-        answer = self.chat_service.answer(question, hits, history)
-
-        # Update conversation history
-        history.append({"role": "user", "content": question})
-        history.append({"role": "assistant", "content": answer})
-        self._conversations[conversation_id] = history[-24:]  # Keep last 12 turns
-
-        sources = [
-            SourceHit(
-                document=hit["document"],
-                page=hit["page"],
-                score=hit["score"],
-                excerpt=hit["text"][:200] + "..." if len(hit["text"]) > 200 else hit["text"],
+        if revision_of is not None:
+            result = generate(self._revision_instructions(user, "compare", source_files, revision_of, instructions))
+        else:
+            key = _document_result_key(
+                self.settings, user, 1, *((Path(name).suffix.lower(), digest) for name, digest in source_files),
+                custom_instructions=instructions,
             )
-            for hit in hits
-        ]
-
-        return ChatResponse(
-            answer=answer,
-            sources=sources,
-            session_id=session_id,
-            mode=self.settings.llm_provider,
-            answer_kind="document",
-        )
-
-    def direct_chat(self, request: AskRequest) -> ChatResponse:
-        """Answer a general question without document context."""
-        answer = self.chat_service.answer_directly(request.question)
-        return ChatResponse(
-            answer=answer,
-            sources=[],
-            session_id=None,
-            mode=self.settings.llm_provider,
-            answer_kind="general",
-        )
-
-    def analyze(self, document: ParsedDocument) -> DocumentAnalysis:
-        """Analyze a single document and return metadata/summary."""
-        from langchain_core.output_parsers import StrOutputParser
-
-        text = "\n\n".join(
-            f"[Page {page.number}]\n{page.text[:5000]}"
-            for page in document.pages
-        )[:self.settings.max_analysis_extracted_chars]
-
-        from app.ai_module.prompt_manager import PromptManager
-
-        prompt = PromptManager.document_analysis(DocumentAnalysis)
-        chain = prompt | self.models.model | PromptManager.analysis_parser(DocumentAnalysis)
-
-        result = chain.invoke({
-            "filename": document.filename,
-            "pages": len(document.pages),
-            "text": text,
-            "provider": self.settings.llm_provider,
-        })
-
-        return DocumentAnalysis(**result)
-
-    def compare(self, reference: ParsedDocument, actual: ParsedDocument) -> CompareResponse:
-        """Compare two documents page by page."""
-        from langchain_core.output_parsers import StrOutputParser
-        from app.ai_module.prompt_manager import PromptManager
-        from app.ai_module.schemas import ChangeItem
-
-        changes = []
-        max_pages = max(len(reference.pages), len(actual.pages))
-
-        for i in range(min(max_pages, 10)):  # Limit to first 10 pages
-            ref_text = reference.pages[i].text if i < len(reference.pages) else ""
-            act_text = actual.pages[i].text if i < len(actual.pages) else ""
-
-            if ref_text == act_text:
-                changes.append(ChangeItem(page=i + 1, changed=False, summary="No changes"))
-            else:
-                prompt = PromptManager.document_compare()
-                chain = prompt | self.models.model | StrOutputParser()
-                summary = chain.invoke({"left": ref_text[:3000], "right": act_text[:3000]})
-                changes.append(ChangeItem(page=i + 1, changed=True, summary=summary))
-
-        return CompareResponse(
-            changes=changes,
-            reference_pages=len(reference.pages),
-            actual_pages=len(actual.pages),
-            mode=self.settings.llm_provider,
-        )
+            result = self.document_results.resolve(
+                "document_compare", key, CompareResponse, lambda: generate(instructions),
+            )
+        return result, self.result_reviews.create(user, "compare", source_files, result, revision_of)

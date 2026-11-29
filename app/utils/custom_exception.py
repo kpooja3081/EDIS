@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import traceback
+from pathlib import Path
 from types import ModuleType, TracebackType
 from typing import TypeAlias
 
@@ -28,6 +29,7 @@ class DocumentIntelligenceError(Exception):
         error_message: object,
         error_details: BaseException | ModuleType | None = None,
     ) -> None:
+        """Initializes DocumentIntelligenceError and stores its dependencies, settings, and runtime state."""
         self.error_message = str(error_message)
         exc_type, exc_value, exc_tb = self._resolve_exception_info(error_details)
         self.original_exception = exc_value
@@ -48,10 +50,34 @@ class DocumentIntelligenceError(Exception):
 
         super().__init__(self.error_message)
 
+    def log_fields(self) -> dict[str, object]:
+        """Return diagnostics without dumping exception text or request data."""
+        error = self.original_exception
+        if error is None:
+            return {"error_type": type(self).__name__}
+
+        frames = traceback.extract_tb(error.__traceback__)
+        fields: dict[str, object] = {"error_type": type(error).__name__}
+        if frames:
+            fields["source"] = f"{Path(self.file_name).name}:{self.lineno}"
+            fields["traceback_frames"] = [
+                {"file": frame.filename, "line": frame.lineno, "function": frame.name}
+                for frame in frames
+            ]
+        cause = error.__cause__ or error.__context__
+        if cause is not None:
+            fields["cause_type"] = type(cause).__name__
+            cause_frames = traceback.extract_tb(cause.__traceback__)
+            if cause_frames:
+                origin = cause_frames[-1]
+                fields["cause_source"] = f"{Path(origin.filename).name}:{origin.lineno}"
+        return fields
+
     @staticmethod
     def _resolve_exception_info(
         error_details: BaseException | ModuleType | None,
     ) -> ExceptionInfo:
+        """Extracts the most useful source location and traceback details."""
         if isinstance(error_details, BaseException):
             return (
                 type(error_details),
@@ -69,6 +95,7 @@ class DocumentIntelligenceError(Exception):
         return sys.exc_info()
 
     def __str__(self) -> str:
+        """Returns a readable summary of the application error."""
         base = (
             f"Error in [{self.file_name}] at line [{self.lineno}] | "
             f"Message: {self.error_message}"
@@ -76,6 +103,7 @@ class DocumentIntelligenceError(Exception):
         return f"{base}\nTraceback:\n{self.traceback_str}" if self.traceback_str else base
 
     def __repr__(self) -> str:
+        """Returns a concise developer-facing representation of the error."""
         return (
             f"{type(self).__name__}(file={self.file_name!r}, "
             f"line={self.lineno}, message={self.error_message!r})"

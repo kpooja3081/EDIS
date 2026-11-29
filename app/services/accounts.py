@@ -1,129 +1,106 @@
-"""Local account management with SQLite storage."""
+"""SQLite storage for local accounts and browser login sessions."""
 from __future__ import annotations
 
 import hashlib
 import secrets
 import sqlite3
-import threading
+import time
+import uuid
+from contextlib import closing
 from pathlib import Path
-from typing import Optional
 
-LOGIN_COOKIE = "edis_session"
-SESSION_SECONDS = 7 * 24 * 60 * 60  # 7 days
+
+LOGIN_COOKIE = "edis_login"
+SESSION_SECONDS = 8 * 60 * 60
+
+
+def _password_hash(password: str, salt: bytes) -> bytes:
+    """Creates a salted password hash for secure credential storage."""
+    return hashlib.scrypt(
+        password.encode("utf-8"), salt=salt, n=2**15, r=8, p=3,
+        maxmem=64 * 1024 * 1024, dklen=32,
+    )
+
+
+def _token_hash(token: str) -> bytes:
+    """Hashes a browser-session token before it is stored."""
+    return hashlib.sha256(token.encode("utf-8")).digest()
 
 
 class AccountStore:
-    """SQLite-backed user account and session management."""
-
-    def __init__(self, db_path: Path):
-        self.db_path = db_path
-        self._lock = threading.Lock()
-        self._conn: Optional[sqlite3.Connection] = None
+    """SQLite accounts and authenticated browser sessions."""
+    def __init__(self, path: Path):
+        """Initializes AccountStore and stores its dependencies, settings, and runtime state."""
+        self.path = path
 
     def initialize(self) -> None:
-        """Create database tables if they don't exist."""
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock:
-            conn = self._get_conn()
-            conn.executescript("""
+        """Creates the account and browser-session tables when needed."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executescript("""
                 CREATE TABLE IF NOT EXISTS accounts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    id TEXT PRIMARY KEY NOT NULL,
+                    username TEXT NOT NULL UNIQUE,
+                    salt BLOB NOT NULL,
+                    password_hash BLOB NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS sessions (
-                    token TEXT PRIMARY KEY,
-                    owner TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP NOT NULL
+                CREATE TABLE IF NOT EXISTS login_sessions (
+                    token_hash BLOB PRIMARY KEY NOT NULL,
+                    account_id TEXT NOT NULL REFERENCES accounts(id),
+                    expires_at INTEGER NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_sessions_owner ON sessions(owner);
-                CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
             """)
-            conn.commit()
 
-    def _get_conn(self) -> sqlite3.Connection:
-        if self._conn is None:
-            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-        return self._conn
-
-    @staticmethod
-    def _hash_password(password: str) -> str:
-        salt = secrets.token_hex(16)
-        hashed = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100000)
-        return f"{salt}:{hashed.hex()}"
-
-    @staticmethod
-    def _verify_password(password: str, stored_hash: str) -> bool:
-        try:
-            salt, hash_hex = stored_hash.split(":")
-            hashed = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100000)
-            return secrets.compare_digest(hashed.hex(), hash_hex)
-        except (ValueError, AttributeError):
-            return False
-
-    def signup(self, username: str, password: str) -> Optional[str]:
-        """Create a new account. Returns owner ID or None if username taken."""
-        with self._lock:
-            conn = self._get_conn()
-            try:
-                conn.execute(
-                    "INSERT INTO accounts (username, password_hash) VALUES (?, ?)",
-                    (username, self._hash_password(password)),
-                )
-                conn.commit()
-                return username
-            except sqlite3.IntegrityError:
-                return None
-
-    def verify(self, username: str, password: str) -> Optional[str]:
-        """Verify credentials. Returns owner ID or None if invalid."""
-        with self._lock:
-            conn = self._get_conn()
-            row = conn.execute(
-                "SELECT password_hash FROM accounts WHERE username = ?", (username,)
-            ).fetchone()
-            if row and self._verify_password(password, row["password_hash"]):
-                return username
-            return None
-
-    def start_session(self, owner: str, existing_token: Optional[str] = None) -> str:
-        """Create or refresh a session. Returns session token."""
-        with self._lock:
-            conn = self._get_conn()
-            # Clean up expired sessions
-            conn.execute("DELETE FROM sessions WHERE expires_at < datetime('now')")
-            # Invalidate existing token if provided
-            if existing_token:
-                conn.execute("DELETE FROM sessions WHERE token = ?", (existing_token,))
-            # Create new session
-            token = secrets.token_hex(16)
-            conn.execute(
-                "INSERT INTO sessions (token, owner, expires_at) VALUES (?, ?, datetime('now', '+7 days'))",
-                (token, owner),
+    def signup(self, username: str, password: str) -> str | None:
+        """Validates and stores a new account."""
+        owner = f"account:{uuid.uuid4().hex}"
+        salt = secrets.token_bytes(16)
+        password_hash = _password_hash(password, salt)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            result = db.execute(
+                """INSERT INTO accounts (id, username, salt, password_hash)
+                   VALUES (?, ?, ?, ?) ON CONFLICT(username) DO NOTHING""",
+                (owner, username, salt, password_hash),
             )
-            conn.commit()
-            return token
+            return owner if result.rowcount == 1 else None
 
-    def session_owner(self, token: Optional[str]) -> Optional[str]:
-        """Get the owner of a valid session, or None."""
+    def verify(self, username: str, password: str) -> str | None:
+        """Checks the password and returns the account ID when the credentials match."""
+        with closing(sqlite3.connect(self.path)) as db:
+            account = db.execute(
+                "SELECT id, salt, password_hash FROM accounts WHERE username = ?", (username,),
+            ).fetchone()
+        owner, salt, expected = account if account else (None, bytes(16), bytes(32))
+        return owner if secrets.compare_digest(_password_hash(password, salt), expected) else None
+
+    def start_session(self, owner: str, previous_token: str | None) -> str:
+        """Creates a new browser session and replaces any previous token."""
+        token = secrets.token_hex(32)
+        now = int(time.time())
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("DELETE FROM login_sessions WHERE expires_at <= ?", (now,))
+            if previous_token:
+                db.execute("DELETE FROM login_sessions WHERE token_hash = ?", (_token_hash(previous_token),))
+            db.execute(
+                "INSERT INTO login_sessions (token_hash, account_id, expires_at) VALUES (?, ?, ?)",
+                (_token_hash(token), owner, now + SESSION_SECONDS),
+            )
+        return token
+
+    def session_owner(self, token: str | None) -> str | None:
+        """Finds the owner of a valid, unexpired browser-session token."""
         if not token:
             return None
-        with self._lock:
-            conn = self._get_conn()
-            row = conn.execute(
-                "SELECT owner FROM sessions WHERE token = ? AND expires_at > datetime('now')",
-                (token,),
+        with closing(sqlite3.connect(self.path)) as db:
+            session = db.execute(
+                "SELECT account_id FROM login_sessions WHERE token_hash = ? AND expires_at > ?",
+                (_token_hash(token), int(time.time())),
             ).fetchone()
-            return row["owner"] if row else None
+        return session[0] if session else None
 
-    def end_session(self, token: Optional[str]) -> None:
-        """Invalidate a session token."""
-        if not token:
-            return
-        with self._lock:
-            conn = self._get_conn()
-            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
-            conn.commit()
+    def end_session(self, token: str | None) -> None:
+        """Removes the browser session associated with the token."""
+        if token:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("DELETE FROM login_sessions WHERE token_hash = ?", (_token_hash(token),))
