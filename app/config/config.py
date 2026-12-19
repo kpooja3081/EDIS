@@ -48,7 +48,13 @@ class Settings:
     background_job_bytes: int = 16_000
     max_background_jobs_per_user: int = 2
     retrieval_min_similarity: float = 0.35
-    retrieval_candidate_multiplier: int = 3
+    retrieval_dense_candidates: int = 20
+    retrieval_lexical_candidates: int = 20
+    retrieval_context_size: int = 4
+    retrieval_reranker: str = "local"
+    retrieval_reranker_model: str = ""
+    retrieval_reranker_min_score: float = 0.1
+    cohere_api_key: str = field(default="", repr=False)
     model_temperature: float = 0.0
     model_timeout_seconds: int = 30
     model_max_retries: int = 1
@@ -120,7 +126,13 @@ class Settings:
             background_job_bytes=int(os.getenv("BACKGROUND_JOB_BYTES", str(cls.background_job_bytes))),
             max_background_jobs_per_user=int(os.getenv("MAX_BACKGROUND_JOBS_PER_USER", str(cls.max_background_jobs_per_user))),
             retrieval_min_similarity=float(os.getenv("RETRIEVAL_MIN_SIMILARITY", str(cls.retrieval_min_similarity))),
-            retrieval_candidate_multiplier=int(os.getenv("RETRIEVAL_CANDIDATE_MULTIPLIER", str(cls.retrieval_candidate_multiplier))),
+            retrieval_dense_candidates=int(os.getenv("RETRIEVAL_DENSE_CANDIDATES", str(cls.retrieval_dense_candidates))),
+            retrieval_lexical_candidates=int(os.getenv("RETRIEVAL_LEXICAL_CANDIDATES", str(cls.retrieval_lexical_candidates))),
+            retrieval_context_size=int(os.getenv("RETRIEVAL_CONTEXT_SIZE", str(cls.retrieval_context_size))),
+            retrieval_reranker=os.getenv("RETRIEVAL_RERANKER", cls.retrieval_reranker).strip().lower(),
+            retrieval_reranker_model=os.getenv("RETRIEVAL_RERANKER_MODEL", "").strip(),
+            retrieval_reranker_min_score=float(os.getenv("RETRIEVAL_RERANKER_MIN_SCORE", str(cls.retrieval_reranker_min_score))),
+            cohere_api_key=os.getenv("COHERE_API_KEY", "").strip(),
             model_temperature=float(os.getenv("MODEL_TEMPERATURE", str(cls.model_temperature))),
             model_timeout_seconds=int(os.getenv("MODEL_TIMEOUT_SECONDS", str(cls.model_timeout_seconds))),
             model_max_retries=int(os.getenv("MODEL_MAX_RETRIES", str(cls.model_max_retries))),
@@ -185,8 +197,16 @@ class Settings:
         if min(self.requests_per_minute, self.requests_per_day, self.auth_attempts_per_minute,
                self.background_job_bytes, self.max_background_jobs_per_user, self.model_timeout_seconds) < 1:
             raise ValueError("Rate, quota, background job and timeout limits must be positive")
-        if not 0 <= self.retrieval_min_similarity <= 1 or not 1 <= self.retrieval_candidate_multiplier <= 10:
-            raise ValueError("Retrieval similarity must be 0 to 1 and candidate multiplier 1 to 10")
+        if not 0 <= self.retrieval_min_similarity <= 1 or not 0 <= self.retrieval_reranker_min_score <= 1:
+            raise ValueError("Retrieval similarity and reranker score thresholds must be 0 to 1")
+        if not all(1 <= count <= 100 for count in (self.retrieval_dense_candidates, self.retrieval_lexical_candidates)):
+            raise ValueError("Dense and lexical candidate counts must be 1 to 100")
+        if not 1 <= self.retrieval_context_size <= 12:
+            raise ValueError("RETRIEVAL_CONTEXT_SIZE must be 1 to 12")
+        if self.retrieval_reranker not in ("local", "cohere", "none"):
+            raise ValueError("RETRIEVAL_RERANKER must be local, cohere or none")
+        if self.retrieval_reranker == "cohere" and not self.cohere_api_key:
+            raise ValueError("COHERE_API_KEY is required for the Cohere reranker")
         if not isfinite(self.model_temperature) or not 0 <= self.model_temperature <= 1 or not 0 <= self.model_max_retries <= 3:
             raise ValueError("Model temperature must be 0 to 1 and model retries 0 to 3")
         if not 1 <= self.chunk_overlap < self.chunk_size:

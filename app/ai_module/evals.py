@@ -17,6 +17,7 @@ import fitz
 import structlog
 from langsmith import tracing_context
 
+from app.ai_module.document_chat import DocumentChatService
 from app.ai_module.document_ingestion import parse_bytes
 from app.ai_module.schemas import AskRequest, ChatResponse
 from app.config.config import Settings
@@ -24,10 +25,6 @@ from app.services.document_workflows import PortalService
 
 HANDBOOK = "eval-travel-handbook.pdf"
 EVAL_USER = "offline-evaluation"
-ABSTENTIONS = {
-    "i don't know based on the documents",
-    "i don't know based on the uploaded documents",
-}
 
 
 @dataclass(frozen=True)
@@ -79,7 +76,6 @@ def handbook_bytes() -> bytes:
 def score_turn(turn: Turn, response: ChatResponse, searches: int) -> dict[str, bool]:
     """Checks routing, retrieval, answer facts, citation correctness, and abstention for one turn."""
     answer = response.answer.strip()
-    normalized = answer.casefold().replace("\u2019", "'").rstrip(".! ")
     checks = {
         "route_correct": response.answer_kind == ("general" if turn.expected == "general" else "document"),
         "retrieval_correct": (searches > 0) == (turn.expected != "general"),
@@ -91,10 +87,11 @@ def score_turn(turn: Turn, response: ChatResponse, searches: int) -> dict[str, b
         }
     else:
         checks["no_citations"] = not response.sources
+        abstained = DocumentChatService.is_unsupported_answer(answer)
         if turn.expected == "unsupported":
-            checks["abstained"] = normalized in ABSTENTIONS
+            checks["abstained"] = abstained
         else:
-            checks["conversational_reply"] = bool(answer) and normalized not in ABSTENTIONS
+            checks["conversational_reply"] = bool(answer) and not abstained
     return checks
 
 

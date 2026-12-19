@@ -60,6 +60,7 @@ class StoredMessage(TypedDict):
     role: Literal["user", "assistant"]
     content: str
     conversation_id: NotRequired[str | None]
+    conversation_title: NotRequired[str]
     answer_kind: NotRequired[Literal["general", "document"]]
     sources: NotRequired[list[dict]]
 

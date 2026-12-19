@@ -13,6 +13,9 @@ passwordToggle.addEventListener('click', () => {
 passwordToggle.hidden = false;
 
 if (signup) {
+  const profile = document.getElementById('signup-profile');
+  profile.hidden = false;
+  profile.disabled = false;
   document.title = 'Create an account | EDIS';
   document.getElementById('account-title').textContent = 'Create an EDIS account';
   document.getElementById('account-prompt').textContent = 'Already have an account?';
@@ -42,7 +45,7 @@ form.addEventListener('submit', async event => {
       return;
     }
     const { detail } = await response.json();
-    errorMessage.textContent = typeof detail === 'string' ? detail : 'Check your username and password.';
+    errorMessage.textContent = typeof detail === 'string' ? detail : 'Check the required fields and try again.';
   } catch {
     errorMessage.textContent = 'Could not reach EDIS. Please try again.';
   } finally {

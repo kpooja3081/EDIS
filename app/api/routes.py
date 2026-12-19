@@ -17,7 +17,7 @@ from app.config.config import Settings
 from app.utils.custom_logger import LOGGER_NAME
 from app.utils.langsmith_tracing import trace_operation
 from app.ai_module.schemas import (
-    MAX_CUSTOM_INSTRUCTIONS, AskRequest, ChatResponse, CompareResponse, DocumentAnalysis, DocumentWorkflow,
+    MAX_CUSTOM_INSTRUCTIONS, AskRequest, ChatResponse, CompareResponse, ConversationRename, DocumentAnalysis, DocumentWorkflow,
     InstructionDefaults, InstructionPreference, ResultReview, ReviewDecision, SavedReport, SavedReportPage,
 )
 from app.security import current_user, get_settings, require_session_id
@@ -138,11 +138,35 @@ def saved_dataset_session(user: User, portal: Portal, response: Response) -> dic
     return {"session": portal.saved_dataset_session(user)}
 
 
+@router.get("/dataset/files")
+def dataset_files(user: User, portal: Portal, request: Request, response: Response) -> dict:
+    """List dataset files without parsing or indexing them."""
+    response.headers["Cache-Control"] = "no-store"
+    files = [path.relative_to(portal.settings.dataset_dir).as_posix() for path in portal.document_ingestion.dataset_files()]
+    request.state.request_log_details = {"file_count": len(files)}
+    return {"files": files}
+
+
+@router.post("/dataset/knowledge-bases", status_code=202)
+def create_dataset_knowledge_base(
+    user: MeteredUser, portal: Portal, name: Annotated[str, Query(max_length=80)],
+) -> Response:
+    """Queue creation and indexing of a named knowledge base from the dataset."""
+    name = name.strip()
+    if not name:
+        raise HTTPException(422, "Enter a name for the knowledge base.")
+    return submit_job(portal, user, 0, "create_dataset_knowledge_base", "Dataset knowledge base creation", lambda: {
+        "result": portal.create_dataset_knowledge_base(user, name),
+    })
+
+
 @router.get("/sessions")
-def list_sessions(user: User, portal: Portal, response: Response) -> dict:
+def list_sessions(user: User, portal: Portal, request: Request, response: Response) -> dict:
     """Lists sessions."""
     response.headers["Cache-Control"] = "no-store"
-    return {"sessions": portal.list_knowledge_bases(user)}
+    sessions = portal.list_knowledge_bases(user)
+    request.state.request_log_details = {"knowledge_base_count": len(sessions)}
+    return {"sessions": sessions}
 
 
 @router.post("/sessions", status_code=201)
@@ -212,6 +236,28 @@ def document_source_page(
 
 
 
+async def read_document_batch(files: list[UploadFile], settings: Settings) -> list[tuple[str, bytes]]:
+    if not files or len(files) > settings.max_files_per_request:
+        raise HTTPException(status_code=400, detail=f"Upload 1–{settings.max_files_per_request} files")
+    return [await read_upload_bytes(file, settings) for file in files]
+
+
+@router.post("/sessions/from-uploads", status_code=202)
+async def create_uploaded_knowledge_base(
+    user: MeteredUser, portal: Portal, settings: Conf,
+    name: Annotated[str, Form(min_length=1, max_length=80)], files: Annotated[list[UploadFile], File()],
+) -> Response:
+    """Queue a named knowledge base from multiple uploaded files."""
+    name = name.strip()
+    if not name:
+        raise HTTPException(422, "Enter a name for the knowledge base.")
+    uploads = await read_document_batch(files, settings)
+    size = sum(len(content) for _, content in uploads)
+    return submit_job(portal, user, size, "create_uploaded_knowledge_base", "Uploaded knowledge base creation", lambda: {
+        "result": portal.create_uploaded_knowledge_base(user, name, uploads),
+    })
+
+
 @router.post("/sessions/{session_id}/documents", response_model=None, responses={202: {"description": "Indexing job queued"}})
 async def upload_documents(
     session_id: str,
@@ -223,10 +269,8 @@ async def upload_documents(
     """Accepts uploaded documents and starts indexing them."""
     require_session_id(session_id)
     portal.warehouse.owned(session_id, user)  # Authorization before processing uploaded bytes.
-    if not files or len(files) > settings.max_files_per_request:
-        raise HTTPException(status_code=400, detail=f"Upload 1–{settings.max_files_per_request} files")
     with track_operation("upload_documents", "Document upload", file_count=len(files)):
-        uploads = [await read_upload_bytes(file, settings) for file in files]
+        uploads = await read_document_batch(files, settings)
         size = sum(len(content) for _, content in uploads)
         if size >= settings.background_job_bytes:
             return submit_job(portal, user, size, "upload_documents_job", "Document indexing", lambda: {
@@ -246,10 +290,12 @@ def load_dataset(session_id: str, user: MeteredUser, portal: Portal) -> Response
 
 
 @router.get("/jobs/{job_id}")
-def job_status(job_id: str, user: User, portal: Portal, response: Response) -> dict:
+def job_status(job_id: str, user: User, portal: Portal, request: Request, response: Response) -> dict:
     """Returns the status or result of an owned background job."""
     response.headers["Cache-Control"] = "no-store"
-    return portal.jobs.get(require_session_id(job_id), user)
+    job = portal.jobs.get(require_session_id(job_id), user)
+    request.state.request_log_details = {"job_status": job["status"]}
+    return job
 
 
 @router.post("/sessions/{session_id}/chat", response_model=ChatResponse)
@@ -297,12 +343,18 @@ def general_chat_history(conversation_id: str, user: User, portal: Portal, respo
 def list_conversations(
     user: User,
     portal: Portal,
+    request: Request,
     response: Response,
     session_id: Annotated[str | None, Query(pattern=r"^[a-f0-9]{32}$")] = None,
 ) -> dict:
     """Lists conversations."""
     response.headers["Cache-Control"] = "no-store"
-    return {"conversations": portal.list_conversations(user, session_id)}
+    conversations = portal.list_conversations(user, session_id)
+    request.state.request_log_details = {
+        "conversation_count": len(conversations),
+        "chat_scope": "knowledge_base" if session_id else "general",
+    }
+    return {"conversations": conversations}
 
 
 @router.get("/conversations/{conversation_id}")
@@ -320,6 +372,24 @@ def conversation_detail(
             user, require_session_id(conversation_id), session_id,
         )
     }
+
+
+@router.put("/conversations/{conversation_id}", status_code=204)
+def rename_conversation(
+    conversation_id: str, data: ConversationRename, user: User, portal: Portal,
+    session_id: Annotated[str | None, Query(pattern=r"^[a-f0-9]{32}$")] = None,
+) -> Response:
+    portal.conversations.update_conversation(user, require_session_id(conversation_id), session_id, data.title)
+    return Response(status_code=204)
+
+
+@router.delete("/conversations/{conversation_id}", status_code=204)
+def delete_conversation(
+    conversation_id: str, user: User, portal: Portal,
+    session_id: Annotated[str | None, Query(pattern=r"^[a-f0-9]{32}$")] = None,
+) -> Response:
+    portal.conversations.update_conversation(user, require_session_id(conversation_id), session_id, None)
+    return Response(status_code=204)
 
 
 @router.post("/analyze", response_model=DocumentAnalysis, responses={202: {"description": "Analysis job queued"}})

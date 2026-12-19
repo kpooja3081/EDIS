@@ -25,6 +25,10 @@ def session(tmp_path):
 
 def test_document_chat_retries_empty_rewrite_and_saves_sources(session):
     portal, session_id = session
+    manifest = portal.warehouse.owned(session_id, "owner")
+    manifest["vector_backend"] = "chroma"
+    manifest["documents"] = [{"name": "kyc.pdf", "sha256": "a" * 64, "pages": 7, "chunks": 1}]
+    portal.warehouse.save_manifest(manifest)
     conversation_id = "a" * 32
     history = [{"role": "user", "content": "Tell me about KYC.", "conversation_id": conversation_id}]
     portal.warehouse.write_json(portal.warehouse.path(session_id) / "history.json", [
@@ -38,7 +42,7 @@ def test_document_chat_retries_empty_rewrite_and_saves_sources(session):
 
     with (
         patch.object(portal.document_chat, "rewrite_query", return_value=rewritten) as rewrite,
-        patch.object(portal.index, "_search_chroma", side_effect=[[], hits]) as search,
+        patch.object(portal.index, "search_locked", side_effect=[[], hits]) as search,
         patch.object(portal.document_chat, "answer", return_value=("See page 7.", hits)) as answer,
     ):
         response = portal.chat(
@@ -47,7 +51,7 @@ def test_document_chat_retries_empty_rewrite_and_saves_sources(session):
         )
 
     rewrite.assert_called_once_with(question, history)
-    assert [entry.args[2:4] for entry in search.call_args_list] == [(rewritten, 2), (question, 2)]
+    assert search.call_args_list == [call(session_id, "owner", rewritten, k=2), call(session_id, "owner", question, k=2)]
     answer.assert_called_once_with(question, hits, history)
     assert response.answer == "See page 7."
     assert response.sources[0].page == 7
@@ -66,7 +70,10 @@ def test_empty_results_and_small_talk_use_existing_answers(session):
         result = portal.chat(session_id, "owner", AskRequest(question=question))
         greeting = portal.chat(session_id, "owner", AskRequest(question="Hello"))
 
-    assert result.answer == "I don't know based on the uploaded documents."
+    assert result.answer == (
+        "I don't have enough context from the selected knowledge base to answer. "
+        "Please check that you've selected the correct knowledge base and try again."
+    )
     assert result.sources == []
     assert search.call_args_list == [call(session_id, "owner", question, k=4)]
     direct.assert_called_once_with("Hello")
@@ -89,6 +96,17 @@ def test_general_chat_stream_emits_answer_deltas_and_persists_result(session):
     assert [event["text"] for event in events if event["type"] == "delta"] == ["Hel", "lo!"]
     assert events[-1]["response"]["answer"] == "Hello!"
     assert portal.general_chat_history("owner", conversation_id)[-1]["content"] == "Hello!"
+
+
+def test_missing_context_stream_suggests_checking_the_selected_knowledge_base(session):
+    portal, session_id = session
+    portal.document_chat.models._model = RunnableLambda(lambda _: '{"intent":"document","answer":null}')
+    with patch.object(portal.index, "search", return_value=[]):
+        events = list(portal.chat_stream(session_id, "owner", AskRequest(question="What is the renewal period?")))
+
+    response = events[-1]["response"]
+    assert response["answer"].endswith("Please check that you've selected the correct knowledge base and try again.")
+    assert response["sources"] == []
 
 
 def test_document_chat_stream_preserves_citations_for_preview(session):
@@ -122,12 +140,27 @@ def test_document_chat_stream_preserves_citations_for_preview(session):
     assert source["sha256"] == document_hash
 
 
-def test_missing_documents_error_leaves_history_empty(session):
+@pytest.mark.parametrize("question", [
+    "Based on the RBI KYC directions, prepare a comprehensive compliance checklist for commercial banks",
+    "What was the total premium income, profit after tax, and solvency ratio of HDFC Life in FY 2024–25? Provide source citations.",
+    "What was HDFC Life's solvency ratio in FY 2024–25?",
+])
+def test_document_questions_request_knowledge_base_context_instead_of_general_answers(session, question):
     portal, session_id = session
-    with pytest.raises(HTTPException) as error:
-        portal.chat(session_id, "owner", AskRequest(question="What is the renewal period?"))
-    assert error.value.status_code == 409
-    assert portal.session_detail(session_id, "owner")["history"] == []
+    portal.document_chat.models._model = RunnableLambda(
+        lambda _: '{"intent":"general","answer":"I do not have live financial data."}'
+    )
+    data = AskRequest(question=question)
+    selected = portal.chat(session_id, "owner", data).model_dump()
+    selected_stream = list(portal.chat_stream(session_id, "owner", data))
+    general = portal.direct_chat(data).model_dump()
+    general_stream = list(portal.direct_chat_stream(data, "owner"))
+
+    assert selected["answer"].startswith("I don't have enough context from the selected knowledge base")
+    assert general["answer"].endswith("Please select the correct knowledge base and try again.")
+    assert selected_stream == [{"type": "done", "response": selected}]
+    assert general_stream == [{"type": "done", "response": general}]
+    assert all(reply["answer_kind"] == "document" and reply["sources"] == [] for reply in (selected, general))
 
 
 def test_combined_greeting_calls_model_without_document_search(session):
@@ -265,7 +298,7 @@ def test_only_validated_source_ids_are_returned(session, source_ids, expected_pa
     with patch.object(portal.index, "search_locked", return_value=hits):
         response = portal.chat(session_id, "owner", AskRequest(question="When does the report say to renew?"))
     if expected_page is None:
-        assert response.answer == "I don't know based on the uploaded documents."
+        assert response.answer.endswith("Please check that you've selected the correct knowledge base and try again.")
         assert response.sources == []
     else:
         assert response.answer == "30 days"

@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark" />
   <title>Sign in | EDIS</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="stylesheet" href="/static/styles.css?v=account-2" />
-  <script src="/static/account.js?v=account-2" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=account-profile-1" />
+  <script src="/static/account.js?v=account-profile-1" defer></script>
 </head>
 <body>
   <header class="site-header">
@@ -25,6 +25,12 @@
       <form id="account-form" method="post" action="/api/auth/login">
         <label for="username">Username</label>
         <input id="username" name="username" required minlength="3" maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false" />
+        <fieldset id="signup-profile" class="account-profile" hidden disabled>
+          <label for="signup-name">Name</label>
+          <input id="signup-name" name="name" required maxlength="100" autocomplete="name" />
+          <label for="signup-email">Email (optional)</label>
+          <input id="signup-email" name="email" type="email" maxlength="254" autocomplete="email" autocapitalize="none" spellcheck="false" />
+        </fieldset>
         <label for="password">Password</label>
         <div class="password-field">
           <input id="password" name="password" type="password" required maxlength="128" autocomplete="current-password" autocapitalize="none" spellcheck="false" />

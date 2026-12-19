@@ -5,8 +5,11 @@ from unittest.mock import patch
 import chromadb
 import pytest
 from chromadb.api.models.Collection import Collection
+from fastapi import HTTPException
 
 from app.ai_module.document_ingestion import Page, ParsedDocument
+from app.ai_module.reranking import CohereReranker
+from app.ai_module.schemas import AskRequest
 from app.config.config import Settings
 from app.services.document_workflows import PortalService
 
@@ -26,7 +29,7 @@ class TestEmbeddings:
 
 @pytest.fixture
 def index(tmp_path, monkeypatch):
-    settings = Settings(storage_dir=tmp_path / "storage", output_dir=tmp_path / "output")
+    settings = Settings(storage_dir=tmp_path / "storage", output_dir=tmp_path / "output", retrieval_reranker="none")
     portal = PortalService(settings)
     store = portal.warehouse
     sid = portal.create_session("owner")["session_id"]
@@ -148,19 +151,135 @@ def test_individual_document_deletion_removes_only_its_index_and_files(index):
     collection = chroma.get_collection(portal.index._collection_name(sid), embedding_function=None)
     assert collection.get(where={"sha256": first_record["sha256"]})["ids"] == []
     assert collection.get(where={"sha256": remaining[0]["sha256"]})["ids"]
+    with patch.object(portal.index, "_search_chroma", return_value=[]):
+        assert portal.index.search(sid, "owner", "first") == []
+        assert [hit["document"] for hit in portal.index.search(sid, "owner", "second")] == ["second.txt"]
 
 
-def test_retrieval_filters_weak_matches_and_reranks_candidates(index):
+def test_hybrid_retrieval_fuses_independent_rankings_before_reranking(index):
     portal, _, sid, _ = index
-    doc = ParsedDocument("report.txt", b"Document content", [Page(1, "Document content")])
+    passages = ["Background material", "Circular ABC-123 deadline", "Circular ABC-123", "Unrelated passage"]
+    doc = ParsedDocument("report.txt", b"Document content", [
+        Page(number, text) for number, text in enumerate(passages, start=1)
+    ])
     portal.ingest(sid, "owner", [doc])
+    digest = sha256(doc.content).hexdigest()
     result = {
-        "ids": [["strong", "exact", "weak"]],
-        "documents": [["Background material", "Renewal submission deadline", "Renewal submission deadline"]],
-        "metadatas": [[{"document": "report.txt", "page": number} for number in (1, 2, 3)]],
-        "distances": [[0.22, 0.26, 0.90]],
+        "ids": [[f"{digest}:{page}:{page - 1}" for page in range(1, 5)]],
+        "documents": [passages],
+        "metadatas": [[{"document": "report.txt", "page": page, "sha256": digest} for page in range(1, 5)]],
+        "distances": [[0.22, 0.26, 0.90, 0.95]],
     }
+    class Reranker:
+        def score(self, question, candidates):
+            assert question == "ABC-123 deadline"
+            assert candidates == [passages[1], passages[0], passages[2]]
+            return [0.7, 0.01, 0.9]
+
+    portal.index.reranker = Reranker()
     with patch.object(Collection, "query", return_value=result) as query:
-        hits = portal.index.search(sid, "owner", "Renewal submission deadline", k=2)
-    assert [hit["chunk_id"] for hit in hits] == ["exact", "strong"]
-    assert query.call_args.kwargs["n_results"] == 6
+        hits = portal.index.search(sid, "owner", "ABC-123 deadline", k=3)
+    assert [hit["page"] for hit in hits] == [3, 2]
+    assert [hit["sha256"] for hit in hits] == [digest, digest]
+    assert query.call_args.kwargs["n_results"] == 20
+
+
+@pytest.mark.parametrize("remove_parsed", [False, True])
+def test_keyword_index_backfills_existing_sessions(index, remove_parsed):
+    portal, store, sid, _ = index
+    doc = ParsedDocument("report.txt", b"Document content", [Page(1, "Circular FIN-2025-37")])
+    portal.ingest(sid, "owner", [doc])
+    folder = store.path(sid)
+    lexical = folder / "lexical.sqlite3"
+    lexical.unlink()
+    if remove_parsed:
+        for path in (folder / "parsed").glob("*.json"):
+            path.unlink()
+
+    with patch.object(portal.index, "_search_chroma", return_value=[]):
+        hits = portal.index.search(sid, "owner", "FIN-2025-37")
+    assert lexical.exists()
+    assert [hit["document"] for hit in hits] == ["report.txt"]
+
+
+def test_keyword_index_recovers_after_manifest_publish_failure(index):
+    portal, store, sid, _ = index
+    old = ParsedDocument("old.txt", b"Existing", [Page(1, "Existing")])
+    new = ParsedDocument("new.txt", b"New", [Page(1, "FIN-2025-37")])
+    portal.ingest(sid, "owner", [old])
+    with patch.object(store, "save_manifest", side_effect=OSError("Write interrupted")):
+        with pytest.raises(OSError, match="Write interrupted"):
+            portal.ingest(sid, "owner", [new])
+
+    with patch.object(portal.index, "_search_chroma", return_value=[]):
+        assert portal.index.search(sid, "owner", "FIN-2025-37") == []
+        portal.ingest(sid, "owner", [new])
+        assert [hit["document"] for hit in portal.index.search(sid, "owner", "FIN-2025-37")] == ["new.txt"]
+
+
+def test_reranker_failure_uses_fusion_and_retries_without_caching_fallback(index):
+    portal, _, sid, _ = index
+    service = portal.index
+    portal.ingest(sid, "owner", [ParsedDocument("policy.txt", b"Policy", [Page(1, "Policy")])])
+    with patch.object(service, "reranker") as reranker:
+        reranker.score.side_effect = [RuntimeError("Reranker unavailable"), [0.01]]
+        assert service.search(sid, "owner", "Policy")[0]["document"] == "policy.txt"
+        assert service.search(sid, "owner", "Policy")
+        assert reranker.score.call_count == 1
+        service._retry_reranker_at = 0
+        assert service.search(sid, "owner", "Policy") == []
+        assert reranker.score.call_count == 2
+
+
+def test_cohere_reranker_restores_the_candidate_order():
+    with patch("app.ai_module.reranking.httpx.post") as post:
+        post.return_value.json.return_value = {"results": [
+            {"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.4},
+        ]}
+        scores = CohereReranker("test-model", "test-key", 10).score("question", ["first", "second"])
+        post.return_value.raise_for_status.assert_called_once()
+    assert scores == [0.4, 0.9]
+
+
+def test_retrieval_cache_reuses_hits_and_invalidates_on_knowledge_base_changes(index):
+    portal, _, sid, _ = index
+    service = portal.index
+    first = ParsedDocument("first.txt", b"First policy", [Page(1, "First policy")])
+    second = ParsedDocument("second.txt", b"Second policy", [Page(1, "Second policy")])
+    other_id = portal.create_session("another-owner")["session_id"]
+    try:
+        service.add(sid, "owner", [first])
+        service.add(other_id, "another-owner", [second])
+        with patch.object(service, "_search_chroma", wraps=service._search_chroma) as search:
+            initial = service.search(sid, "owner", "Policy")
+            assert initial[0]["document"] == "first.txt"
+            initial[0]["document"] = "changed by caller"
+            assert service.search(sid, "owner", "Policy")[0]["document"] == "first.txt"
+            assert search.call_count == 1
+
+            with (
+                patch.object(portal.document_chat, "general_reply", return_value=None),
+                patch.object(portal.document_chat, "answer", side_effect=[("First reply", []), ("Second reply", [])]),
+            ):
+                first_reply = portal.chat(sid, "owner", AskRequest(question="Policy", conversation_id="a" * 32))
+                second_reply = portal.chat(sid, "owner", AskRequest(question="Policy", conversation_id="b" * 32))
+            assert (first_reply.answer, second_reply.answer) == ("First reply", "Second reply")
+            assert search.call_count == 1
+
+            with pytest.raises(HTTPException) as forbidden:
+                service.search(sid, "another-owner", "Policy")
+            assert forbidden.value.status_code == 404
+            assert search.call_count == 1
+            assert service.search(other_id, "another-owner", "Policy")[0]["document"] == "second.txt"
+            assert search.call_count == 2
+
+            service.add(sid, "owner", [second])
+            assert {hit["document"] for hit in service.search(sid, "owner", "Policy")} == {"first.txt", "second.txt"}
+            assert search.call_count == 3
+            service.delete_document(sid, "owner", sha256(second.content).hexdigest())
+            assert [hit["document"] for hit in service.search(sid, "owner", "Policy")] == ["first.txt"]
+            assert search.call_count == 4
+            assert service.search(other_id, "another-owner", "Policy")[0]["document"] == "second.txt"
+            assert search.call_count == 4
+    finally:
+        service.delete_session(other_id, "another-owner")

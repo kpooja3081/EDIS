@@ -28,6 +28,9 @@ def test_docs_renders_readme_as_project_documentation(client):
     assert "Enterprise Document Intelligence System</h1>" in response.text
     assert "<table>" in response.text
     assert "DOCUMENTATION_TOC" not in response.text
+    assert '<details open><summary><a href="#enterprise-document-intelligence-system">' in response.text
+    assert '<details><summary><a href="#key-features">Key Features</a></summary>' in response.text
+    assert '<a href="#document-chat">Document Chat</a>' in response.text
     assert "API Reference" in response.text
     assert "swagger-ui" not in response.text
 

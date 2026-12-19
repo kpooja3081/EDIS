@@ -14,10 +14,12 @@ env/
 .pytest_cache
 .mypy_cache
 output/
+documents/storage/
 logs/
 runtime_data/
 tests/
 requirements-dev.txt
+requirements*.resolved.txt
 data_downloading_script/
 documents_archieve/
 handwritten_notes/

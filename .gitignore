@@ -10,6 +10,9 @@ __pycache__/
 runtime_data/
 /logs/
 /output/
+/requirements.resolved.txt
+/requirements-dev.resolved.txt
+/documents/storage/
 /tests/*
 !/tests/test_*.py
 /data_downloading_script/downloads/

@@ -18,7 +18,13 @@ from app.ai_module.prompt_manager import PromptManager
 from app.utils.custom_logger import LOGGER_NAME
 
 logger = get_logger(LOGGER_NAME)
-NO_DOCUMENT_EVIDENCE = "I don't know based on the uploaded documents."
+NO_DOCUMENT_EVIDENCE = (
+    "I don't have enough context from the selected knowledge base to answer. "
+    "Please check that you've selected the correct knowledge base and try again."
+)
+NO_KNOWLEDGE_BASE_SELECTED = (
+    "I don't have knowledge base context for this question. Please select the correct knowledge base and try again."
+)
 NonBlankText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 GREETING = r"(?:hi+|hello+|hey+|hiya|yo|good (?:morning|afternoon|evening|night)|namaste|namaskar)"
@@ -37,6 +43,21 @@ SMALL_TALK = re.compile(
     r"thank you(?: so much)?|thanks(?: a lot)?|bye|goodbye)"
     rf"(?:{SMALL_TALK_SEPARATOR}{ADDRESS})?"
 )
+DOCUMENT_EVIDENCE_REQUEST = re.compile(
+    r"\b(?:(?:provide|include|add|give|show|with) (?:source )?citations?|cite (?:your |the )?sources|"
+    r"based on (?:the |these |my )?(?:uploaded )?(?:documents?|reports?|files?|knowledge base)|"
+    r"(?:rbi|irdai|sebi)\b[^.?!\n]{0,60}\b(?:directions?|circulars?|regulations?)|"
+    r"kyc (?:master )?directions)\b", re.IGNORECASE,
+)
+FINANCIAL_METRIC = re.compile(r"\b(?:premium income|profit after tax|solvency ratio)\b", re.IGNORECASE)
+REPORTING_PERIOD = re.compile(r"\b(?:20\d{2}|fy\s*\d{2,4}|financial year)\b", re.IGNORECASE)
+
+
+def needs_document_evidence(question: str) -> bool:
+    """Keep explicit source requests and dated financial figures on the document route."""
+    return bool(DOCUMENT_EVIDENCE_REQUEST.search(question) or (
+        FINANCIAL_METRIC.search(question) and REPORTING_PERIOD.search(question)
+    ))
 
 
 class ChatRoute(BaseModel):
@@ -94,16 +115,21 @@ class DocumentChatService:
     @staticmethod
     def is_unsupported_answer(answer: str) -> bool:
         """Checks whether the model returned the designated no-evidence answer."""
-        normalized = answer.strip().casefold().replace("\u2019", "'").rstrip(".")
+        normalized = answer.strip().casefold().replace("\u2019", "'").rstrip(".! ")
         return normalized in {
             "i don't know based on the documents",
             "i don't know based on the uploaded documents",
+            "i don't know based on the uploaded documents. please check that you've selected the correct knowledge base",
+            NO_DOCUMENT_EVIDENCE.casefold().rstrip("."),
+            NO_KNOWLEDGE_BASE_SELECTED.casefold().rstrip("."),
         }
 
     def general_reply(self, question: str, history: list[dict], documents: list[str]) -> str | None:
         """Generates a conversational answer without document search or citations."""
         if self.is_small_talk(question):
             return self.answer_directly(question)
+        if needs_document_evidence(question):
+            return None
 
         recent = "\n".join(
             f"{turn['role']}: {turn['content'][:1_000]}"
@@ -135,6 +161,9 @@ class DocumentChatService:
                 if chunk:
                     yield {"type": "delta", "text": chunk}
             yield {"type": "route", "answer": answer}
+            return
+        if needs_document_evidence(question):
+            yield {"type": "route", "answer": None}
             return
 
         recent = "\n".join(f"{turn['role']}: {turn['content'][:1_000]}" for turn in history[-6:])

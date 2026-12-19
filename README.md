@@ -6,7 +6,7 @@
 - General AI chat and conversational chat with one or more uploaded documents.
 - Supports PDF, DOCX, and TXT files, drag-and-drop upload, multiple-file upload, and the predefined server dataset.
 - Lets users create and switch between named knowledge bases; the Document Library lists indexed files and supports individual deletion.
-- Reuses previously indexed datasets and provides Chat History to reopen conversations and continue contextual follow-ups.
+- Reopens existing knowledge bases and provides Chat History to continue contextual follow-ups.
 - Streams chat replies as they are generated. Citations show source filenames, page numbers, and evidence excerpts; preview a cited page's extracted text with the matching excerpt highlighted when available.
 - Supports **New Chat**, no-evidence responses, and user-specific isolation.
 
@@ -63,14 +63,16 @@ In **Command Prompt**, run:
 
 ```cmd
 env\Scripts\activate.bat
-python -m pip install -r requirements.txt
+uv pip compile requirements.txt --no-emit-package orjson -o requirements.resolved.txt && uv pip install --no-deps -r requirements.resolved.txt && uv pip uninstall orjson
 ```
 
 In **PowerShell**, run:
 
 ```powershell
 .\env\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+uv pip compile requirements.txt --no-emit-package orjson -o requirements.resolved.txt
+uv pip install --no-deps -r requirements.resolved.txt
+uv pip uninstall orjson
 ```
 
 ### 4. Configure `.env`
@@ -128,7 +130,9 @@ uv python list
 uv python install 3.12
 uv venv env --python 3.12 --seed
 source env/bin/activate
-python -m pip install -r requirements.txt
+uv pip compile requirements.txt --no-emit-package orjson -o requirements.resolved.txt &&
+uv pip install --no-deps -r requirements.resolved.txt &&
+uv pip uninstall orjson
 ```
 
 Create `.env` if it is missing, then open it in TextEdit.
@@ -180,7 +184,7 @@ Each publisher branch downloads source files into the `raw/` prefix and writes v
 
 | Layer | Status | What EDIS Includes |
 | --- | --- | --- |
-| UI Layer | ✅ | HTML, CSS, and JavaScript. Login, signup, and workspace UI. |
+| UI Layer | ✅ | HTML, CSS, and JavaScript. Login, signup, and workspace UI with a collapsible, draggable-width sidebar. |
 | API Layer | ✅ | FastAPI endpoints for upload, chat, analysis, comparison, review, and health checks. |
 | AI Layer | ✅ | LangChain and LangGraph workflows. OpenAI is the default provider for chat, analysis, and comparison. Groq and Gemini can be selected through `.env`. |
 | Data Layer | ✅ | Chroma vector index, SQLite for accounts, and local JSON storage for chat history and review decisions. |
@@ -200,27 +204,33 @@ Each publisher branch downloads source files into the `raw/` prefix and writes v
 | MCP Client / Server | ⏳ | Integration is pending. |
 | Human-in-the-Loop (HITL) | ✅ | **Approve** and **Request changes** options for Analysis and Compare, with saved review notes. |
 | Memory | ✅ | Separate histories for General Chat and Document Chat. Users can resume after a refresh in the same tab or start a **New Chat**. |
-| Caching | ✅ | An in-memory `cachetools` cache for Analysis and Compare results. |
+| Caching | ✅ | In-memory caches for Analysis and Compare results and Document Chat retrieval. |
 | LLM Gateway | ⏳ | Gateway options are documented below. The app currently calls providers directly. |
 | Async | ✅ | Upload, dataset loading, analysis, and comparison use async API routes. Blocking operations run in a thread pool. |
 
 ## Agentic RAG Architecture
 
-EDIS routes each message to General Chat or the document workflow. Uploading files or selecting **Load Dataset** creates the searchable knowledge base.
+EDIS routes each message to General Chat or the document workflow. Use **Upload Documents** to select local files or **Load Dataset** to preview files from the server folder. Enter a knowledge base name and choose **Create** to index the selected files in a new knowledge base.
 
 ```mermaid
 flowchart TD
-    Upload["Upload Documents or Load Dataset"] --> Index["Parse, chunk, and embed documents"]
+    Upload["Upload Documents and select files"] --> Create
+    Dataset["Load Dataset and review files"] --> Create["Name the knowledge base and choose Create"]
+    Create --> Index["Parse, chunk, and embed documents"]
     Index --> Chroma[("Session-scoped Chroma index")]
+    Index --> FTS[("Session-scoped SQLite FTS5 index")]
 
     Ask["User question and conversation history"] --> Route{"Does the question need documents?"}
     Route -->|General chat| General["Generate an LLM reply without retrieval"]
     Route -->|Documents required| Ready{"Is a knowledge base available?"}
     Ready -->|No| Load["Ask the user to upload or load documents"]
     Ready -->|Yes| Rewrite["Rewrite a follow-up using document chat history"]
-    Rewrite --> Search["Embed the query and retrieve top-K chunks"]
+    Rewrite --> Search["Retrieve semantic and keyword candidates independently"]
     Chroma --> Search
-    Search --> RetryCheck{"Rewritten query returned zero hits?"}
+    FTS --> Search
+    Search --> Fusion["Fuse ranks and deduplicate by chunk ID"]
+    Fusion --> Rerank["Rerank candidates and select context"]
+    Rerank --> RetryCheck{"Rewritten query returned zero hits?"}
     RetryCheck -->|Yes| Retry["Search once with the original question"]
     RetryCheck -->|No| Evidence{"Chunks available?"}
     Retry --> Evidence
@@ -236,15 +246,29 @@ flowchart TD
 
 - **Routing.** Simple greetings receive a direct model reply. Other requests go through a validated intent router. If the route output is invalid, EDIS retries once and asks the user to rephrase if the retry fails.
 - **Follow-up query rewrite.** After “What was LIC's solvency ratio?”, the follow-up “And the previous year?” can become “What was LIC's solvency ratio in the previous financial year?” The graph searches with the rewritten query and gives the answer model the original question, recent document-chat history, and retrieved excerpts. With no document-chat history, the graph searches with the original question.
-- **Retrieval and citations.** The default search requests up to four chunks from the authenticated user's indexed session. The backend accepts citations only for source IDs included in the current model context. The UI shows the document, page, and excerpt.
+- **Retrieval and citations.** Chroma retrieves semantic matches while SQLite FTS5 uses BM25 to find keyword matches in the authenticated user's selected knowledge base. Reciprocal Rank Fusion combines both rankings and deduplicates by chunk ID. A cross-encoder scores the combined candidates and selects up to four chunks by default. The backend accepts citations only for source IDs included in the current model context. The UI shows the document, page, and excerpt.
 
-Source files include the [document chat graph](app/ai_module/document_chat_graph.py), [routing and answer validation](app/ai_module/document_chat.py), [Chroma retrieval](app/ai_module/retrieval.py), and [conversation orchestration](app/services/conversations.py).
+Source files include the [document chat graph](app/ai_module/document_chat_graph.py), [routing and answer validation](app/ai_module/document_chat.py), [hybrid retrieval](app/ai_module/retrieval.py), [BM25 and rank fusion](app/ai_module/lexical_index.py), [reranking](app/ai_module/reranking.py), and [conversation orchestration](app/services/conversations.py).
+
+### Configure hybrid retrieval
+
+| Environment variable | Default | What it controls |
+| --- | --- | --- |
+| `RETRIEVAL_DENSE_CANDIDATES` | `20` | Chroma candidate limit before filtering |
+| `RETRIEVAL_LEXICAL_CANDIDATES` | `20` | BM25 candidate limit |
+| `RETRIEVAL_MIN_SIMILARITY` | `0.35` | Minimum cosine similarity for the Chroma branch |
+| `RETRIEVAL_CONTEXT_SIZE` | `4` | Default context size. API clients can set `top_k` to request 1–12 chunks |
+| `RETRIEVAL_RERANKER` | `local` | Use `local`, `cohere`, or `none` to use the fused ranking directly |
+| `RETRIEVAL_RERANKER_MODEL` | Provider default | FastEmbed model ID for local reranking or a Cohere Rerank model ID |
+| `RETRIEVAL_RERANKER_MIN_SCORE` | `0.1` | Minimum active reranker score on its 0–1 scale. Tune for the selected model |
+
+The local MiniLM cross-encoder runs on CPU and caches its model under the configured storage root. Its first use can download model weights. If it fails, EDIS logs `reranker_unavailable`, uses the fused ranking, and retries the reranker on a later request. To opt into Cohere, set `RETRIEVAL_RERANKER=cohere` and supply `COHERE_API_KEY`. Cohere receives the query and candidate passages for scoring. [Cohere Rerank API](https://docs.cohere.com/v2/reference/rerank)
 
 ## Low-level design
 
 - FastAPI routes validate requests and deliver responses. `PortalService` coordinates Analysis and Compare result caching, model execution, and review creation. [API routes](app/api/routes.py) · [PortalService](app/services/document_workflows.py)
 - General and document chat serialize messages within each conversation. Different conversations can run concurrently. Document chat rechecks the knowledge-base manifest before saving a reply. [Conversation service](app/services/conversations.py)
-- Index writes coordinate per knowledge base. The manifest publishes a batch after Chroma writes and source-file writes succeed. Search filters on manifest hashes, and ingestion retries use stable chunk IDs. The locks are scoped to the running app process. [Index service](app/ai_module/retrieval.py) · [Session storage](app/services/session_storage.py)
+- Index writes coordinate per knowledge base. The manifest publishes a batch after Chroma, SQLite FTS5, and source-file writes succeed. Search checks ownership and limits both branches to the published document set. Existing knowledge bases build the keyword index on first search using saved chunks. The locks are scoped to the running app process. [Index service](app/ai_module/retrieval.py) · [Session storage](app/services/session_storage.py)
 
 ## Configure the language model
 
@@ -311,20 +335,29 @@ Console settings apply to the current terminal and take precedence over the corr
 
 ## Automated tests
 
-The **Python CI** workflow runs on GitHub pushes and pull requests using Python 3.12. Flake8 checks the code, and pytest covers workflows, authentication, ownership, and upload validation. CI also audits runtime dependencies with `pip-audit`, scans Python source with Bandit, and builds the Docker image. The workflow needs no API keys.
+The **EDIS CI/CD** workflow runs on GitHub pushes and pull requests using Python 3.12. The lint and test job, security scans, and Docker build run in parallel. On pushes to `main`, the ECS deployment starts after all three jobs pass and appears in the same Actions run. To run the pipeline manually, select **Run workflow** on `main`. The CI checks need no API keys, and the deployment uses GitHub OIDC to sign in to AWS.
+
+For the first deployment, set the GitHub Actions variables and create the ECR repository and ECS cluster. Run **EDIS CI/CD** from `main` to publish the image. If the ECS service is missing, the run summary lists the image URI and skips the rollout. Use that image in the initial task definition and create the ECS service. Subsequent runs publish the new image, verify ECS monitoring permissions, and update the active service.
 
 CI has a temporary exception for four ChromaDB server advisories (`PYSEC-2026-311`, `PYSEC-2026-3813`, `PYSEC-2026-3814`, and `PYSEC-2026-3815`). EDIS uses Chroma's embedded `PersistentClient` with app-generated embeddings. CI still fails on other findings. The unfiltered local command below shows the full audit report. Remove the exceptions when patched versions are available or before enabling a Chroma server. [ChromaDB issue tracker](https://github.com/chroma-core/chroma/issues/7909)
 
-Install `requirements.txt` to run the app. Install `requirements-dev.txt` from the project root to run the development checks. It includes the runtime dependencies.
+The install commands resolve dependencies with uv, omit upstream `orjson`, and install Trail of Bits' patched `meteorjson` with its compatibility extra. That extra handles `orjson` imports in ChromaDB, LangGraph SDK, and LangSmith. The uninstall command removes any upstream `orjson` left in an existing environment. The fork is a temporary replacement with maintenance through May 31, 2027. [Trail of Bits advisory](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/)
+
+Package metadata checks such as `uv pip check` can report `orjson` as missing because upstream dependencies still declare it by distribution name. The Docker build verifies that Python imports the patched implementation and that the upstream distribution is absent.
+
+From the project root with the environment active, resolve and install the development dependencies. The audit below uses the resolved runtime requirements.
 
 ```powershell
-uv pip install -r requirements-dev.txt
+uv pip compile requirements-dev.txt --no-emit-package orjson -o requirements-dev.resolved.txt
+uv pip install --no-deps -r requirements-dev.resolved.txt
+uv pip uninstall orjson
 $env:PYTHON_DOTENV_DISABLED = "1"
 $env:LANGSMITH_TRACING = "false"
 $env:LANGSMITH_TRACING_V2 = "false"
 .\env\Scripts\python.exe -m flake8 --select E9,F app data_downloading_script tests
 .\env\Scripts\python.exe -m pytest -q tests
-.\env\Scripts\python.exe -m pip_audit -r requirements.txt
+uv pip compile requirements.txt --no-emit-package orjson -o requirements.resolved.txt
+.\env\Scripts\python.exe -m pip_audit --no-deps --disable-pip -r requirements.resolved.txt
 .\env\Scripts\python.exe -m bandit -r app data_downloading_script -ll
 ```
 
@@ -332,15 +365,15 @@ $env:LANGSMITH_TRACING_V2 = "false"
 
 | Scope | Default |
 | --- | --- |
-| Chat, upload, dataset load, analysis, and comparison | 30 requests per minute and 100 per UTC day for each account |
+| Chat, upload, dataset indexing, analysis, and comparison | 30 requests per minute and 100 per UTC day for each account |
 | Signup and login | 10 attempts per minute per client IP |
 | Analysis input | 15 MiB, 150 PDF pages, and 500,000 extracted characters per file |
 | Comparison input | 15 MiB, 100 PDF pages, and 500,000 extracted characters per file |
 | Background processing | Two active or waiting jobs per account |
-| Document chat retrieval | Minimum cosine similarity of `0.35`, with survivors reranked by similarity and query-term coverage |
+| Document chat retrieval | Up to 20 dense and 20 BM25 candidates, cross-encoder reranking, and four final chunks by default |
 | Model options | Temperature `0`, a 30-second timeout, and one SDK retry per model |
 
-Override the defaults using [.env.example](.env.example). The workspace queues dataset loads, larger uploads, analyses, comparisons, and revisions. Direct Analysis and Compare API clients can submit `background=true` as a form field. A queued response returns `202 Accepted` with a `job_id` and a `Location` header. Poll `GET /api/jobs/{job_id}` with the same account to read the result and review ID. Job status lives in the serving process for up to 30 minutes after completion. Keep one app worker for this queue. Completed reports and quotas use persistent storage.
+Override the defaults using [.env.example](.env.example). The workspace queues dataset knowledge base creation, larger uploads, analyses, comparisons, and revisions. Direct Analysis and Compare API clients can submit `background=true` as a form field. A queued response returns `202 Accepted` with a `job_id` and a `Location` header. Poll `GET /api/jobs/{job_id}` with the same account to read the result and review ID. Job status lives in the serving process for up to 30 minutes after completion. Keep one app worker for this queue. Completed reports and quotas use persistent storage.
 
 Parsed copies live under each session's `parsed/` directory. Deleting a session removes its parsed copies, source uploads, and index.
 
@@ -428,6 +461,8 @@ The following tables describe the broader evaluation plan for EDIS.
 ## Caching
 
 Analysis and Compare use a per-process `cachetools` cache. Successful results are scoped to the authenticated user and kept for up to one hour, with at most 100 entries shared across both workflows. A hit skips document parsing and model calls. Look for `cache_hit` or `cache_miss` in the application logs and, when enabled, in the LangSmith trace.
+
+Document Chat caches retrieved chunks for up to five minutes, with at most 128 entries per process. A hit reuses the chunks for the same account, knowledge base, search query, embedding profile, document set, and result limit. Index updates and deletions clear the affected knowledge base's entries. A hit saves the embedding and vector search, and the model still generates the reply using the current conversation. Look for `retrieval_cache_hit` and `retrieval_cache_miss` in the logs.
 
 The table outlines the local setup and options for distributed caching and monitoring.
 

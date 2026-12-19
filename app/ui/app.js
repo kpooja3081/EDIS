@@ -1,5 +1,6 @@
 let activeSession = null;
 let knowledgeBases = [];
+let datasetSelected = false;
 let token = ""; // Intentionally only in JS memory; not localStorage.
 let sessionKey = 'edis.activeSession';
 let accountEnabled = false;
@@ -8,7 +9,6 @@ const conversationIdPattern = /^[a-f0-9]{32}$/;
 const runningOperations = new Map();
 let conversationListRequest = 0;
 const operationLabels = {
-  'upload-btn': 'Uploading and indexing documents',
   'dataset-btn': 'Loading dataset',
   'ask-btn': 'Preparing a reply',
   'analyze-btn': 'Generating summary',
@@ -82,6 +82,13 @@ async function waitForJob(jobId) {
 }
 function show(id, value) { $(id).textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); }
 function busy(id, state) { $(id).disabled = state; }
+const workspaceAccount = mountWorkspaceAccount(request, (workflow, instructions) => {
+  const editor = instructionEditors.find(item => item.workflow === workflow);
+  if (!editor.edited) {
+    editor.input.value = instructions;
+    if (instructions) $(`${editor.id}-panel`).open = true;
+  }
+});
 function processing(id, state, label = operationLabels[id]) {
   const button = $(id);
   button.setAttribute('aria-busy', String(state));
@@ -102,11 +109,97 @@ if ($('token-save')) {
 }
 const workspaceTabs = [...document.querySelectorAll('.tab')];
 const workspaceShell = document.querySelector('.app-shell');
+const workspaceLayout = document.querySelector('.workspace-layout');
 const workspaceSidebar = $('workspace-sidebar');
 const sidebarToggle = $('workspace-sidebar-toggle');
 const sidebarBackdrop = $('sidebar-backdrop');
+const sidebarResizer = $('sidebar-resizer');
 const mobileSidebarQuery = window.matchMedia('(max-width: 760px)');
+const sidebarWidthStorageKey = 'edis.workspace.sidebarWidth';
+const minimumSidebarWidth = 256;
+const maximumSidebarWidth = 480;
+const minimumMainWidth = 320;
+
+function sidebarWidthLimit() {
+  return Math.max(
+    minimumSidebarWidth,
+    Math.min(
+      maximumSidebarWidth,
+      workspaceLayout.clientWidth - minimumMainWidth - sidebarResizer.offsetWidth,
+    ),
+  );
+}
+function setSidebarWidth(width, persist = false) {
+  const maximum = sidebarWidthLimit();
+  const bounded = Math.round(Math.min(maximum, Math.max(minimumSidebarWidth, width)));
+  workspaceLayout.style.setProperty('--sidebar-width', `${bounded}px`);
+  sidebarResizer.setAttribute('aria-valuemax', String(maximum));
+  sidebarResizer.setAttribute('aria-valuenow', String(bounded));
+  if (persist) {
+    try {
+      window.localStorage.setItem(sidebarWidthStorageKey, String(bounded));
+    } catch (error) {
+      console.warn('Could not save sidebar width preference.', error);
+    }
+  }
+  return bounded;
+}
+function savedSidebarWidth() {
+  try {
+    const width = Number(window.localStorage.getItem(sidebarWidthStorageKey));
+    return Number.isFinite(width) && width > 0 ? width : 304;
+  } catch (error) {
+    console.warn('Could not read sidebar width preference.', error);
+    return 304;
+  }
+}
+function resizeSidebarFromPointer(clientX) {
+  const layoutLeft = workspaceLayout.getBoundingClientRect().left;
+  setSidebarWidth(clientX - layoutLeft - sidebarResizer.offsetWidth / 2);
+}
+setSidebarWidth(savedSidebarWidth());
+let sidebarResizePointer = null;
+sidebarResizer.addEventListener('pointerdown', event => {
+  if (mobileSidebarQuery.matches || workspaceShell.classList.contains('sidebar-collapsed') || event.button !== 0) return;
+  event.preventDefault();
+  sidebarResizePointer = event.pointerId;
+  workspaceLayout.classList.add('is-resizing');
+  sidebarResizer.focus();
+  sidebarResizer.setPointerCapture(event.pointerId);
+  resizeSidebarFromPointer(event.clientX);
+});
+sidebarResizer.addEventListener('pointermove', event => {
+  if (event.pointerId === sidebarResizePointer) resizeSidebarFromPointer(event.clientX);
+});
+function finishSidebarResize(event) {
+  if (event.pointerId !== sidebarResizePointer) return;
+  setSidebarWidth(workspaceSidebar.getBoundingClientRect().width, true);
+  workspaceLayout.classList.remove('is-resizing');
+  if (sidebarResizer.hasPointerCapture(event.pointerId)) sidebarResizer.releasePointerCapture(event.pointerId);
+  sidebarResizePointer = null;
+}
+sidebarResizer.addEventListener('pointerup', finishSidebarResize);
+sidebarResizer.addEventListener('pointercancel', finishSidebarResize);
+sidebarResizer.addEventListener('lostpointercapture', finishSidebarResize);
+sidebarResizer.addEventListener('keydown', event => {
+  if (mobileSidebarQuery.matches || workspaceShell.classList.contains('sidebar-collapsed')) return;
+  let width = workspaceSidebar.getBoundingClientRect().width;
+  if (event.key === 'ArrowLeft') width -= 16;
+  else if (event.key === 'ArrowRight') width += 16;
+  else if (event.key === 'Home') width = minimumSidebarWidth;
+  else if (event.key === 'End') width = sidebarWidthLimit();
+  else return;
+  event.preventDefault();
+  setSidebarWidth(width, true);
+});
+window.addEventListener('resize', () => {
+  if (!mobileSidebarQuery.matches && !workspaceShell.classList.contains('sidebar-collapsed')) {
+    const currentWidth = Number.parseFloat(workspaceLayout.style.getPropertyValue('--sidebar-width'));
+    setSidebarWidth(Number.isFinite(currentWidth) ? currentWidth : savedSidebarWidth());
+  }
+});
 function setSidebarCollapsed(collapsed) {
+  workspaceAccount.closeMenu();
   workspaceShell.classList.toggle('sidebar-collapsed', collapsed);
   sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
   const label = collapsed
@@ -128,11 +221,15 @@ sidebarToggle.addEventListener('click', () => {
 });
 sidebarBackdrop.addEventListener('click', () => setSidebarCollapsed(true));
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && mobileSidebarQuery.matches && !workspaceShell.classList.contains('sidebar-collapsed')) {
+  if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open], #conversation-menu:popover-open') &&
+      mobileSidebarQuery.matches && !workspaceShell.classList.contains('sidebar-collapsed')) {
     setSidebarCollapsed(true);
   }
 });
-const syncSidebarMode = event => setSidebarCollapsed(event.matches);
+const syncSidebarMode = event => {
+  setSidebarCollapsed(event.matches);
+  if (!event.matches) setSidebarWidth(savedSidebarWidth());
+};
 if (mobileSidebarQuery.addEventListener) mobileSidebarQuery.addEventListener('change', syncSidebarMode);
 else mobileSidebarQuery.addListener(syncSidebarMode);
 function readSidebarPreference(key) {
@@ -199,71 +296,54 @@ for (const tab of workspaceTabs) {
     if (mobileSidebarQuery.matches) setSidebarCollapsed(true);
   });
 }
-$('upload-btn').addEventListener('click', async () => {
-  const files = $('chat-files').files;
-  if (!files.length) return show('session-status', 'Choose files first.');
-  setIndexBusy(true);
-  processing('upload-btn', true);
-  show('session-status', 'Uploading and indexing your documents…');
-  try {
-    let sessionId = activeSession;
-    if (!sessionId) {
-      const suggestedName = files[0].name.replace(/\.[^.]+$/, '').slice(0, 80) || 'Uploaded documents';
-      const session = await createKnowledgeBaseRecord(suggestedName);
-      sessionId = session.session_id;
-      activateSession(sessionId, [], session.documents);
-    }
-    const body = new FormData();
-    [...files].forEach(file => body.append('files', file));
-    const started = await request(`/api/sessions/${sessionId}/documents`, { method: 'POST', body });
-    const result = started.job_id ? (await waitForJob(started.job_id)).result : started;
-    await refreshActiveKnowledgeBase();
-    show('session-status', `Uploaded and indexed ${result.added_documents} documents / ${result.added_chunks} chunks.`);
-  } catch (e) { showIndexError(e); }
-  finally { processing('upload-btn', false); setIndexBusy(false); }
+const chatFiles = $('chat-files');
+chatFiles.addEventListener('change', () => {
+  const count = chatFiles.files.length;
+  if (!count) return;
+  clearDatasetSelection();
+  show('knowledge-base-status', `${count} file${count === 1 ? '' : 's'} selected. Enter a name and choose Create.`);
 });
+$('upload-btn').addEventListener('click', () => chatFiles.click());
 $('dataset-btn').addEventListener('click', async () => {
-  setIndexBusy(true);
+  setSourceButtons(true);
+  busy('knowledge-base-create', true);
   processing('dataset-btn', true);
-  show('session-status', 'Checking for a saved dataset index…');
+  show('knowledge-base-status', 'Reading the dataset folder…');
   try {
-    let sessionId = activeSession;
-    if (!sessionId) {
-      const { session: saved } = await request('/api/dataset/session');
-      if (saved) {
-        showRestoredSession(saved);
-        return;
-      }
-      const created = await createKnowledgeBaseRecord('Server dataset');
-      sessionId = created.session_id;
-      activateSession(sessionId, [], created.documents);
-    }
-    show('session-status', 'Loading and indexing the server dataset…');
-    const started = await request(`/api/sessions/${sessionId}/dataset`, { method: 'POST' });
-    const result = started.job_id ? (await waitForJob(started.job_id)).result : started;
-    await refreshActiveKnowledgeBase();
-    const skipped = result.skipped_files.length ? ` ${result.skipped_files.length} files skipped.` : '';
-    show('session-status', `Dataset ready: ${result.added_documents} documents / ${result.added_chunks} chunks indexed.${skipped}`);
-  } catch (e) { showIndexError(e); }
-  finally { processing('dataset-btn', false); setIndexBusy(false); }
+    const { files } = await request('/api/dataset/files');
+    chatFiles.value = '';
+    datasetSelected = true;
+    $('dataset-selection').hidden = false;
+    show('dataset-file-count', `${files.length} dataset file${files.length === 1 ? '' : 's'} selected`);
+    $('dataset-file-list').replaceChildren(...files.map(file => resultNode('li', null, file)));
+    show('knowledge-base-status', 'Enter a name and choose Create to index the selected files.');
+    $('knowledge-base-name').focus();
+  } catch (error) {
+    clearDatasetSelection();
+    show('knowledge-base-status', `Could not load dataset: ${error.message}`);
+  } finally {
+    processing('dataset-btn', false);
+    busy('knowledge-base-create', false);
+    setSourceButtons(false);
+  }
 });
-function setIndexBusy(state) {
-  setSourceButtons(state);
-  busy('ask-btn', state);
-  busy('new-chat-btn', state);
-  if (state) chatStatus('Indexing documents…');
+function clearDatasetSelection() {
+  datasetSelected = false;
+  $('dataset-selection').hidden = true;
+  $('dataset-file-list').replaceChildren();
 }
+$('dataset-clear').addEventListener('click', () => {
+  clearDatasetSelection();
+  show('knowledge-base-status', 'Dataset selection cleared.');
+});
 function setSourceButtons(state) {
+  busy('chat-files', state);
   busy('upload-btn', state);
   busy('dataset-btn', state);
 }
 function chatStatus(message, error = false) {
   $('chat-status').dataset.error = String(error);
   show('chat-status', message);
-}
-function showIndexError(error) {
-  show('session-status', `Error: ${error.message}`);
-  chatStatus(`Could not index documents: ${error.message}`, true);
 }
 function conversationKey() {
   return `${sessionKey}.conversation.${activeSession ?? 'general'}`;
@@ -293,12 +373,6 @@ async function loadKnowledgeBases(selectedId = activeSession) {
   $('knowledge-base-delete').disabled = !selected;
   return knowledgeBases;
 }
-async function createKnowledgeBaseRecord(name) {
-  const query = new URLSearchParams({ name });
-  const session = await request(`/api/sessions?${query}`, { method: 'POST' });
-  await loadKnowledgeBases(session.session_id);
-  return session;
-}
 function renderDocumentLibrary(documents = []) {
   const list = $('document-library-list');
   list.replaceChildren();
@@ -320,12 +394,19 @@ function renderDocumentLibrary(documents = []) {
     list.append(item);
   }
 }
-function activateSession(sessionId, history = [], documents = []) {
+function showChatScope(name) {
+  const scope = $('chat-knowledge-base');
+  scope.textContent = name || 'General Chat';
+  scope.title = name ? `Active knowledge base: ${name}` : 'General Chat';
+  scope.classList.toggle('has-knowledge-base', Boolean(name));
+}
+function activateSession({ session_id: sessionId, name, history = [], documents = [] }) {
   const currentId = activeSession === sessionId ? conversationId : null;
   activeSession = sessionId;
   try { sessionStorage.setItem(sessionKey, sessionId); } catch {}
   $('knowledge-base-select').value = sessionId;
   $('knowledge-base-delete').disabled = false;
+  showChatScope(name);
   renderDocumentLibrary(documents);
   const latestId = history.findLast(turn => conversationIdPattern.test(turn.conversation_id))?.conversation_id;
   startConversation(currentId ?? savedConversationId() ?? latestId);
@@ -335,7 +416,7 @@ function activateSession(sessionId, history = [], documents = []) {
   loadConversations();
 }
 function showRestoredSession(session) {
-  activateSession(session.session_id, session.history, session.documents);
+  activateSession(session);
   show('session-status', `Using ${session.name} with ${session.documents.length} indexed documents.`);
 }
 async function refreshActiveKnowledgeBase() {
@@ -345,7 +426,7 @@ async function refreshActiveKnowledgeBase() {
   if (activeSession !== sessionId) return;
   await loadKnowledgeBases(sessionId);
   if (activeSession !== sessionId) return;
-  activateSession(session.session_id, session.history, session.documents);
+  activateSession(session);
 }
 async function deleteIndexedDocument(document) {
   const sessionId = activeSession;
@@ -360,18 +441,20 @@ async function deleteIndexedDocument(document) {
     show('document-library-status', `Could not remove document: ${error.message}`);
   }
 }
+function conversationPath(sessionId, id = '') {
+  const scope = sessionId ? `?${new URLSearchParams({ session_id: sessionId })}` : '';
+  return `/api/conversations${id ? `/${id}` : ''}${scope}`;
+}
 async function loadConversations() {
   const status = $('conversation-list-status');
   const list = $('conversation-list');
   const pending = ++conversationListRequest;
   const requestedSession = activeSession;
+  closeConversationMenu();
   list.replaceChildren();
-  const params = new URLSearchParams();
-  if (requestedSession) params.set('session_id', requestedSession);
   show('conversation-list-status', 'Loading chats…');
   try {
-    const query = params.toString();
-    const { conversations } = await request(`/api/conversations${query ? `?${query}` : ''}`);
+    const { conversations } = await request(conversationPath(requestedSession));
     if (pending !== conversationListRequest || requestedSession !== activeSession) return;
     if (!conversations.length) {
       show('conversation-list-status', 'No saved chats yet.');
@@ -380,12 +463,24 @@ async function loadConversations() {
     show('conversation-list-status', `${conversations.length} saved chat${conversations.length === 1 ? '' : 's'}.`);
     for (const conversation of conversations) {
       const item = resultNode('li', 'conversation-entry');
-      const button = resultNode('button', null, conversation.title);
+      const button = resultNode('button', 'conversation-open', conversation.title);
+      button.dataset.conversationId = conversation.conversation_id;
       button.type = 'button';
       button.title = `${conversation.title} · ${conversation.message_count} messages`;
       if (conversation.conversation_id === conversationId) button.setAttribute('aria-current', 'true');
       button.addEventListener('click', () => openConversation(conversation.conversation_id));
-      item.append(button);
+      const more = resultNode('button', 'conversation-more', '⋯');
+      more.type = 'button';
+      more.title = 'Chat options';
+      more.setAttribute('popovertarget', 'conversation-menu');
+      more.setAttribute('aria-label', `Options for chat: ${conversation.title}`);
+      more.setAttribute('aria-controls', 'conversation-menu');
+      more.setAttribute('aria-expanded', 'false');
+      more.addEventListener('click', event => {
+        event.preventDefault();
+        toggleConversationMenu(more, conversation, requestedSession);
+      });
+      item.append(button, more);
       list.append(item);
     }
   } catch (error) {
@@ -395,12 +490,10 @@ async function loadConversations() {
   }
 }
 async function openConversation(id) {
+  if ($('ask-btn').disabled) return;
   const requestedSession = activeSession;
-  const params = new URLSearchParams();
-  if (requestedSession) params.set('session_id', requestedSession);
-  const query = params.toString();
   try {
-    const { history } = await request(`/api/conversations/${id}${query ? `?${query}` : ''}`);
+    const { history } = await request(conversationPath(requestedSession, id));
     if (requestedSession !== activeSession) return;
     startConversation(id);
     renderConversation(history);
@@ -410,23 +503,153 @@ async function openConversation(id) {
     chatStatus(`Could not open this conversation: ${error.message}`, true);
   }
 }
+const conversationMenu = $('conversation-menu');
+let conversationMenuTarget;
+function closeConversationMenu() {
+  if (conversationMenu.matches(':popover-open')) conversationMenu.hidePopover();
+}
+document.querySelector('.workspace-sidebar-scroll').addEventListener('scroll', closeConversationMenu);
+window.addEventListener('resize', closeConversationMenu);
+function toggleConversationMenu(button, conversation, sessionId) {
+  if (conversationMenu.matches(':popover-open')) {
+    const sameChat = conversationMenuTarget.button === button;
+    conversationMenu.hidePopover();
+    if (sameChat) return;
+  }
+  conversationMenuTarget?.button.setAttribute('aria-expanded', 'false');
+  conversationMenuTarget = { button, conversation, sessionId };
+  conversationMenu.showPopover({ source: button });
+  const anchor = button.getBoundingClientRect();
+  const popup = conversationMenu.getBoundingClientRect();
+  const fitsBeside = anchor.right + popup.width + 12 <= window.innerWidth;
+  const left = fitsBeside ? anchor.right + 4 : Math.min(anchor.right - popup.width, window.innerWidth - popup.width - 8);
+  const top = fitsBeside ? Math.min(anchor.top, window.innerHeight - popup.height - 8)
+    : anchor.bottom + popup.height + 8 <= window.innerHeight ? anchor.bottom + 4 : anchor.top - popup.height - 4;
+  conversationMenu.style.left = `${Math.max(8, left)}px`;
+  conversationMenu.style.top = `${Math.max(8, top)}px`;
+  button.setAttribute('aria-expanded', 'true');
+  conversationMenu.querySelector('button').focus({ preventScroll: true });
+}
+conversationMenu.addEventListener('toggle', () => {
+  if (conversationMenu.matches(':popover-open')) return;
+  conversationMenuTarget?.button.setAttribute('aria-expanded', 'false');
+  conversationMenuTarget = undefined;
+});
+for (const option of conversationMenu.querySelectorAll('button')) {
+  option.addEventListener('click', () => {
+    const { button, conversation, sessionId } = conversationMenuTarget;
+    conversationMenu.hidePopover();
+    button.focus();
+    openConversationAction(option.dataset.conversationAction, conversation, sessionId);
+  });
+}
+const conversationDialog = $('conversation-action-dialog');
+const conversationTitle = $('conversation-new-title');
+const conversationSubmit = $('conversation-action-submit');
+let conversationAction;
+function openConversationAction(action, conversation, sessionId) {
+  const deleting = action === 'delete';
+  conversationAction = { deleting, conversation, sessionId };
+  show('conversation-action-title', deleting ? 'Delete chat?' : 'Rename chat');
+  $('conversation-rename-fields').hidden = deleting;
+  conversationTitle.disabled = deleting;
+  conversationTitle.required = !deleting;
+  conversationTitle.value = conversation.title;
+  $('conversation-delete-message').hidden = !deleting;
+  show('conversation-delete-message', `“${conversation.title}” will be removed from your chat history.`);
+  show('conversation-action-submit', deleting ? 'Delete chat' : 'Save name');
+  conversationSubmit.classList.toggle('button-danger', deleting);
+  conversationSubmit.classList.toggle('button-primary', !deleting);
+  $('conversation-action-error').hidden = true;
+  conversationDialog.showModal();
+  if (deleting) $('conversation-action-cancel').focus();
+  else conversationTitle.select();
+}
+$('conversation-action-cancel').addEventListener('click', () => conversationDialog.close());
+conversationDialog.addEventListener('cancel', event => {
+  if (conversationSubmit.disabled) event.preventDefault();
+});
+$('conversation-action-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const { deleting, conversation, sessionId } = conversationAction;
+  const id = conversation.conversation_id;
+  const errorMessage = $('conversation-action-error');
+  const title = conversationTitle.value.trim();
+  if (!deleting && !title) {
+    show('conversation-action-error', 'Enter a name for this chat.');
+    errorMessage.hidden = false;
+    conversationTitle.focus();
+    return;
+  }
+  conversationSubmit.disabled = true;
+  busy('conversation-action-cancel', true);
+  errorMessage.hidden = true;
+  try {
+    const options = deleting ? { method: 'DELETE' } : {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title }),
+    };
+    await request(conversationPath(sessionId, id), options);
+    conversationDialog.close();
+    if (activeSession !== sessionId) return;
+    const deletedActiveChat = deleting && conversationId === id;
+    if (deletedActiveChat) resetConversation();
+    await loadConversations();
+    if (deletedActiveChat) $('question').focus();
+    else if (deleting) $('conversation-history').querySelector('summary').focus();
+    else $('conversation-list').querySelector(`[data-conversation-id="${id}"]`)?.focus();
+  } catch (error) {
+    show('conversation-action-error', error.message);
+    errorMessage.hidden = false;
+  } finally {
+    conversationSubmit.disabled = false;
+    busy('conversation-action-cancel', false);
+  }
+});
 $('knowledge-base-create').addEventListener('click', async () => {
   const name = $('knowledge-base-name').value.trim();
   if (!name) {
     show('knowledge-base-status', 'Enter a name for the knowledge base.');
     return;
   }
-  busy('knowledge-base-create', true);
+  const useDataset = datasetSelected;
+  const files = Array.from(chatFiles.files);
+  if (!useDataset && !files.length) {
+    show('knowledge-base-status', 'Select files or load the dataset first.');
+    return;
+  }
+  processing('knowledge-base-create', true, 'Creating and indexing knowledge base');
+  busy('knowledge-base-name', true);
+  busy('dataset-clear', true);
+  setSourceButtons(true);
   show('knowledge-base-status', 'Creating knowledge base…');
   try {
-    const created = await createKnowledgeBaseRecord(name);
-    activateSession(created.session_id, [], created.documents);
+    let started;
+    if (useDataset) {
+      const query = new URLSearchParams({ name });
+      started = await request(`/api/dataset/knowledge-bases?${query}`, { method: 'POST' });
+    } else {
+      const body = new FormData();
+      body.append('name', name);
+      files.forEach(file => body.append('files', file));
+      started = await request('/api/sessions/from-uploads', { method: 'POST', body });
+    }
+    show('knowledge-base-status', 'Indexing selected files…');
+    const { result } = await waitForJob(started.job_id);
+    clearDatasetSelection();
+    chatFiles.value = '';
     $('knowledge-base-name').value = '';
-    show('knowledge-base-status', `${name} is ready.`);
+    const session = await request(`/api/sessions/${result.session_id}`);
+    await loadKnowledgeBases(session.session_id);
+    showRestoredSession(session);
+    const skipped = result.skipped_files?.length;
+    show('knowledge-base-status', `${name} is ready. ${result.added_documents} indexed${skipped ? `, ${skipped} skipped` : ''}.`);
   } catch (error) {
     show('knowledge-base-status', `Could not create knowledge base: ${error.message}`);
   } finally {
-    busy('knowledge-base-create', false);
+    processing('knowledge-base-create', false);
+    busy('knowledge-base-name', false);
+    busy('dataset-clear', false);
+    setSourceButtons(false);
   }
 });
 $('knowledge-base-name').addEventListener('keydown', event => {
@@ -449,10 +672,12 @@ $('knowledge-base-select').addEventListener('change', async event => {
   show('knowledge-base-status', 'Opening knowledge base…');
   try {
     const session = await request(`/api/sessions/${sessionId}`);
-    activateSession(session.session_id, session.history, session.documents);
+    if ($('knowledge-base-select').value !== sessionId) return;
+    activateSession(session);
     show('knowledge-base-status', '');
     show('session-status', `${session.name} is ready.`);
   } catch (error) {
+    if ($('knowledge-base-select').value !== sessionId) return;
     show('knowledge-base-status', `Could not open knowledge base: ${error.message}`);
     await loadKnowledgeBases();
   }
@@ -478,12 +703,14 @@ $('knowledge-base-delete').addEventListener('click', async () => {
   }
 });
 async function restoreGeneralChat() {
+  showChatScope();
   renderConversation([]);
   loadConversations();
   const savedId = savedConversationId();
   startConversation(savedId);
   if (savedId) {
     const { history } = await request(`/api/chat/history/${savedId}`);
+    if (activeSession || conversationId !== savedId) return;
     renderConversation(history);
   }
   chatStatus('');
@@ -501,8 +728,8 @@ async function restoreSession() {
         return;
       }
       sessionKey = `edis.activeSession.${account.account_id}`;
-      $('sign-out').hidden = false;
     }
+    workspaceAccount.load();
     await loadKnowledgeBases();
     let sessionId;
     try { sessionId = sessionStorage.getItem(sessionKey); } catch {}
@@ -514,15 +741,11 @@ async function restoreSession() {
     if (sessionId) {
       try { sessionStorage.removeItem(sessionKey); } catch {}
     }
-    const { session } = await request('/api/dataset/session');
-    if (session) showRestoredSession(session);
-    else {
-      activeSession = null;
-      $('knowledge-base-select').value = '';
-      $('knowledge-base-delete').disabled = true;
-      renderDocumentLibrary();
-      await restoreGeneralChat();
-    }
+    activeSession = null;
+    $('knowledge-base-select').value = '';
+    $('knowledge-base-delete').disabled = true;
+    renderDocumentLibrary();
+    await restoreGeneralChat();
   } catch (error) {
     chatStatus(`Could not restore your session: ${error.message}`, true);
   } finally {
@@ -531,18 +754,6 @@ async function restoreSession() {
     setSourceButtons(false);
   }
 }
-$('sign-out').addEventListener('click', async () => {
-  busy('sign-out', true);
-  $('sign-out-error').hidden = true;
-  try {
-    await request('/api/auth/logout', { method: 'POST' });
-    window.location.replace('/login');
-  } catch (error) {
-    show('sign-out-error', `Could not sign out: ${error.message}`);
-    $('sign-out-error').hidden = false;
-    busy('sign-out', false);
-  }
-});
 window.addEventListener('pageshow', event => {
   if (event.persisted && accountEnabled) window.location.reload();
 });
@@ -555,9 +766,17 @@ function chatMessage(role) {
 function fillChatMessage(bubble, text, sources = []) {
   bubble.querySelector('.typing-indicator')?.remove();
   bubble.querySelectorAll('.chat-message-text, .sources').forEach(node => node.remove());
-  bubble.append(resultNode('p', 'chat-message-text', text));
+  if (bubble.classList.contains('chat-message-assistant')) {
+    const blocks = text.split(/(?:\r?\n[ \t]*){2,}/);
+    bubble.append(...blocks.map(block => resultNode('p', 'chat-message-text', block)));
+  } else {
+    bubble.append(resultNode('p', 'chat-message-text', text));
+  }
   if (!sources.length) return;
+  const sessionId = activeSession;
   const citations = resultNode('div', 'sources');
+  citations.setAttribute('role', 'group');
+  citations.setAttribute('aria-label', 'Cited sources');
   for (const source of sources) {
     const card = resultNode('details', 'source');
     card.append(
@@ -566,7 +785,7 @@ function fillChatMessage(bubble, text, sources = []) {
     );
     const preview = resultNode('button', 'button button-small button-secondary', 'Preview source page');
     preview.type = 'button';
-    preview.addEventListener('click', () => previewSource(source));
+    preview.addEventListener('click', () => previewSource(source, sessionId));
     card.append(preview);
     citations.append(card);
   }
@@ -602,39 +821,52 @@ function highlightSourceText(text, excerpt) {
   mark.textContent = text.slice(index, index + needle.length);
   container.append(mark, document.createTextNode(text.slice(index + needle.length)));
 }
-async function previewSource(source) {
-  const sessionId = activeSession;
-  const currentSession = knowledgeBases.find(session => session.session_id === sessionId);
-  const matches = currentSession?.documents.filter(document => document.name === source.document) || [];
-  const digest = source.sha256 || (matches.length === 1 ? matches[0].sha256 : null);
+let sourcePreviewRequest;
+async function previewSource(source, sessionId) {
+  sourcePreviewRequest?.abort();
+  sourcePreviewRequest = new AbortController();
+  const { signal } = sourcePreviewRequest;
   const dialog = $('source-preview-dialog');
   show('source-preview-title', `${source.document} · Page ${source.page}`);
   show('source-preview-status', 'Loading source page…');
   $('source-preview-text').replaceChildren();
-  if (!sessionId || !digest) {
-    show('source-preview-status', 'This saved citation cannot be matched to a document in the selected knowledge base.');
-    dialog.showModal();
-    return;
-  }
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
   try {
-    const page = await request(`/api/sessions/${sessionId}/documents/${digest}/pages/${source.page}`);
+    if (!sessionId) throw new Error('This citation has no knowledge base.');
+    let digest = source.sha256;
+    if (!digest) {
+      const session = await request(`/api/sessions/${sessionId}`, { signal });
+      const matches = session.documents.filter(document => document.name === source.document);
+      if (matches.length !== 1) throw new Error('This citation could not be matched to a single document.');
+      digest = matches[0].sha256;
+    }
+    const page = await request(`/api/sessions/${sessionId}/documents/${digest}/pages/${source.page}`, { signal });
+    if (signal.aborted) return;
     show('source-preview-status', `Extracted text · Page ${page.page}`);
     highlightSourceText(page.text, source.excerpt);
   } catch (error) {
-    show('source-preview-status', `Could not preview this source: ${error.message}`);
+    if (signal.aborted) return;
+    const fallback = source.excerpt ? ' Showing the saved citation excerpt.' : '';
+    show('source-preview-status', `Could not preview the full page: ${error.message}${fallback}`);
+    show('source-preview-text', source.excerpt || '');
   }
 }
 $('source-preview-close').addEventListener('click', () => $('source-preview-dialog').close());
+$('source-preview-dialog').addEventListener('close', () => {
+  if (!$('source-preview-dialog').open) sourcePreviewRequest?.abort();
+});
 $('new-chat-btn').addEventListener('click', () => {
   if ($('new-chat-btn').disabled) return;
-  startConversation();
-  renderConversation([]);
+  resetConversation();
   loadConversations();
-  chatStatus('');
-  $('question').value = '';
   $('question').focus();
 });
+function resetConversation() {
+  startConversation();
+  renderConversation([]);
+  chatStatus('');
+  $('question').value = '';
+}
 async function askQuestion() {
   if ($('ask-btn').disabled) return;
   const input = $('question');
@@ -663,7 +895,7 @@ async function askQuestion() {
       ? `/api/sessions/${activeSession}/chat/stream`
       : '/api/chat/stream';
     let complete = false;
-    await streamRequest(url, { question, top_k: 4, conversation_id: conversationId }, event => {
+    await streamRequest(url, { question, conversation_id: conversationId }, event => {
       if (event.type === 'delta') {
         reply.querySelector('.typing-indicator')?.remove();
         let text = reply.querySelector('.chat-message-text');
@@ -912,6 +1144,7 @@ const instructionEditors = ['analysis', 'compare'].map(workflow => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ instructions }),
       });
+      editor.edited = editor.input.value.trim() !== instructions;
       instructionStatus(editor, instructions ? 'Default saved.' : 'Default cleared.');
     } catch (error) {
       instructionStatus(editor, `Could not save default: ${error.message}`, true);
@@ -993,9 +1226,14 @@ function reportListEntry(report) {
   const item = resultNode('li');
   const button = resultNode('button', 'button button-secondary report-list-entry');
   button.type = 'button';
-  const details = [reportWorkflowLabels[report.workflow], reportStatusLabels[report.status], new Date(report.created_at).toLocaleString()];
-  if (report.revises_review_id) details.push('Revision');
-  button.append(resultNode('strong', null, report.filenames.join(' / ')), resultNode('span', null, details.join(' · ')));
+  const metadata = resultNode('span', 'report-list-meta');
+  const date = resultNode('time', null, new Date(report.created_at).toLocaleDateString(undefined, { dateStyle: 'medium' }));
+  date.dateTime = report.created_at;
+  const status = resultNode('span', 'report-list-state', reportStatusLabels[report.status]);
+  status.dataset.status = report.status;
+  metadata.append(resultNode('span', null, reportWorkflowLabels[report.workflow]), date, status);
+  if (report.revises_review_id) metadata.append(resultNode('span', null, 'Revision'));
+  button.append(resultNode('strong', 'report-list-filename', report.filenames.join(' / ')), metadata);
   button.addEventListener('click', () => openSavedReport(report.review_id));
   item.append(button);
   return item;

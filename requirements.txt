@@ -11,6 +11,7 @@ python-docx>=1.1,<2
 reportlab>=4.2,<5
 PyJWT>=2.8,<3
 pydantic>=2.9,<3
+email-validator>=2.2,<3
 structlog>=24.4,<27
 cachetools==6.2.4
 
@@ -21,6 +22,8 @@ langchain-google-genai==4.5.3
 langchain-openai==1.8.5
 langgraph==1.2.24
 langsmith==0.16.0
+# Patched implementation for transitive orjson imports. Exclude upstream orjson at install time.
+meteorjson[orjson]==3.13.0
 huggingface-hub>=1.0,<3
 fastembed>=0.9,<1
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from app.ai_module.document_chat import DocumentChatService
+from app.ai_module.document_chat import DocumentChatService, NO_KNOWLEDGE_BASE_SELECTED
 from app.ai_module.schemas import AskRequest, ChatResponse, SourceHit
 from app.ai_module.retrieval import IndexService
 from app.config.config import Settings
@@ -72,16 +72,44 @@ class ConversationService:
             })
             entry["message_count"] += 1
             entry["_last_message_index"] = index
-            if turn["role"] == "user" and entry["title"] == "New chat":
+            if title := turn.get("conversation_title"):
+                entry["_custom_title"] = title
+            elif turn["role"] == "user" and entry["title"] == "New chat":
                 entry["title"] = turn["content"].strip()[:80] or "New chat"
         return [
-            {key: value for key, value in entry.items() if not key.startswith("_")}
+            {"conversation_id": entry["conversation_id"], "title": entry.get("_custom_title", entry["title"]),
+             "message_count": entry["message_count"]}
             for entry in sorted(
                 conversations.values(),
                 key=lambda item: item["_last_message_index"],
                 reverse=True,
             )
         ]
+
+    def update_conversation(self, user: str, conversation_id: str, sid: str | None, title: str | None) -> None:
+        """Rename a saved chat, or remove its turns when title is None."""
+        if sid is None:
+            lock_key = ("general", user, conversation_id)
+            storage_lock = self.warehouse.general_chat_lock
+            path = self.warehouse.general_history_path(user)
+        else:
+            self.warehouse.owned(sid, user)
+            lock_key = ("document", sid, conversation_id)
+            storage_lock = self.warehouse.lock
+            path = self.warehouse.path(sid) / "history.json"
+        with self.warehouse.conversation_locks.hold(lock_key), storage_lock:
+            if sid is not None:
+                self.warehouse.owned(sid, user)
+            history = self.warehouse.read_history(path)
+            turns = self._conversation(history, conversation_id)
+            if not turns:
+                raise HTTPException(404, "Conversation not found")
+            if title is None:
+                history = [turn for turn in history if turn.get("conversation_id") != conversation_id]
+            else:
+                for turn in turns:
+                    turn["conversation_title"] = title
+            self.warehouse.write_json(path, history)
 
     def get_conversation(
         self, user: str, conversation_id: str, sid: str | None = None,
@@ -132,7 +160,7 @@ class ConversationService:
             else:
                 yield event
         if response is None:
-            raise HTTPException(409, "Use Load Dataset or Upload Documents before asking about files.")
+            response = self._no_knowledge_base_response()
         if path is not None:
             with self.warehouse.general_chat_lock:
                 self._save_chat_turns(path, self.warehouse.read_history(path), data, response)
@@ -142,8 +170,14 @@ class ConversationService:
         """Answers general chat."""
         answer = self.document_chat.general_reply(question, history=history, documents=[])
         if answer is None:
-            raise HTTPException(409, "Use Load Dataset or Upload Documents before asking about files.")
+            return self._no_knowledge_base_response()
         return self._general_chat_response(answer)
+
+    def _no_knowledge_base_response(self) -> ChatResponse:
+        return ChatResponse(
+            answer=NO_KNOWLEDGE_BASE_SELECTED, sources=[], session_id=None,
+            mode=self.settings.chat_provider, answer_kind="document",
+        )
 
     def _general_chat_response(self, answer: str, sid: str | None = None) -> ChatResponse:
         """Builds the API response for a general chat answer."""
@@ -166,8 +200,12 @@ class ConversationService:
             },
         ]
         if data.conversation_id is not None:
+            title = next((turn.get("conversation_title") for turn in reversed(history)
+                          if turn.get("conversation_id") == data.conversation_id), None)
             for turn in turns:
                 turn["conversation_id"] = data.conversation_id
+                if title:
+                    turn["conversation_title"] = title
         self.warehouse.write_json(path, (history + turns)[-40:])
 
     def chat(self, sid: str, user: str, data: AskRequest) -> ChatResponse:
@@ -189,7 +227,7 @@ class ConversationService:
                     "user": user,
                     "question": data.question,
                     "history": document_history,
-                    "top_k": data.top_k,
+                    "top_k": data.top_k if data.top_k is not None else self.settings.retrieval_context_size,
                 })
                 result = ChatResponse(
                     answer=state["answer"],
@@ -232,9 +270,10 @@ class ConversationService:
             else:
                 history = [turn for turn in conversation if turn.get("answer_kind") != "general"]
                 query = self.document_chat.rewrite_query(data.question, history)
-                hits = self.index.search(sid, user, query, k=data.top_k)
+                top_k = data.top_k if data.top_k is not None else self.settings.retrieval_context_size
+                hits = self.index.search(sid, user, query, k=top_k)
                 if not hits and query != data.question:
-                    hits = self.index.search(sid, user, data.question, k=data.top_k)
+                    hits = self.index.search(sid, user, data.question, k=top_k)
 
                 complete = None
                 for event in self.document_chat.answer_events(data.question, hits, history):
